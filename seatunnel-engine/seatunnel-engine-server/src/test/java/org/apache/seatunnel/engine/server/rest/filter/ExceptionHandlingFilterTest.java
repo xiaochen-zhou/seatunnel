@@ -35,7 +35,7 @@ import static org.mockito.Mockito.when;
 public class ExceptionHandlingFilterTest {
 
     @Test
-    void testErrorResponseKeepsTheMessageAndDropsTheStackFrames() throws Exception {
+    void testErrorResponseIncludesStackTrace() throws Exception {
         StringWriter body = new StringWriter();
         HttpServletResponse response = mock(HttpServletResponse.class);
         when(response.getWriter()).thenReturn(new PrintWriter(body));
@@ -54,11 +54,11 @@ public class ExceptionHandlingFilterTest {
         Assertions.assertTrue(json.contains("Job id is required"), json);
         Assertions.assertTrue(json.contains("IllegalArgumentException"), json);
         Assertions.assertTrue(json.contains("\"status\":\"fail\""), json);
-        Assertions.assertFalse(json.contains("at org.apache.seatunnel"), json);
+        Assertions.assertTrue(json.contains("at org.apache.seatunnel"), json);
     }
 
     @Test
-    void testUnexpectedFailureIsReportedAsAServerErrorWithoutStackFrames() throws Exception {
+    void testUnexpectedFailureIncludesRootCauseAndStackTrace() throws Exception {
         StringWriter body = new StringWriter();
         HttpServletResponse response = mock(HttpServletResponse.class);
         when(response.getWriter()).thenReturn(new PrintWriter(body));
@@ -67,14 +67,22 @@ public class ExceptionHandlingFilterTest {
         filter.init(null);
         FilterChain chain =
                 (req, resp) -> {
-                    throw new IllegalStateException("cluster is not ready");
+                    throw new RuntimeException(
+                            "Unable to create a sink for identifier 'Paimon'.",
+                            new IllegalStateException(
+                                    "Table tc_ods.PAY.test_tbl does not exist in Catalog Paimon."));
                 };
 
         filter.doFilter(mock(ServletRequest.class), response, chain);
 
         verify(response).setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
         String json = body.toString();
-        Assertions.assertTrue(json.contains("cluster is not ready"), json);
-        Assertions.assertFalse(json.contains("at org.apache.seatunnel"), json);
+        Assertions.assertTrue(
+                json.contains("Unable to create a sink for identifier 'Paimon'."), json);
+        Assertions.assertTrue(
+                json.contains(
+                        "Caused by: java.lang.IllegalStateException: Table tc_ods.PAY.test_tbl does not exist in Catalog Paimon."),
+                json);
+        Assertions.assertTrue(json.contains("at org.apache.seatunnel"), json);
     }
 }
