@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -58,6 +59,7 @@ public class HazelcastMetricsSnapshotStateStore
 
     private final IMap<Long, Map<TaskLocation, SeaTunnelMetricsContext>> metricsImap;
     private final int partitionCount;
+    private final boolean statsTrackingEnabled;
     private final AtomicLong activePartitionKeyCount = new AtomicLong();
     private final AtomicLong taskSnapshotCount = new AtomicLong();
     private final Object metricsStatsLock = new Object();
@@ -68,11 +70,11 @@ public class HazelcastMetricsSnapshotStateStore
 
     /**
      * Bounded executor used to merge partitions in parallel when {@code partitionCount > 1}.
-     * <p>
-     * The merge of a partition performs a blocking distributed {@code IMap.compute}; running
+     *
+     * <p>The merge of a partition performs a blocking distributed {@code IMap.compute}; running
      * that on the common ForkJoinPool makes the pool spawn compensation threads until the JVM
-     * thread limit is hit and Hazelcast operation threads (heartbeats etc.) are starved.
-     * A fixed-size pool keeps the number of threads that can block bounded, no matter how many
+     * thread limit is hit and Hazelcast operation threads (heartbeats etc.) are starved. A
+     * fixed-size pool keeps the number of threads that can block bounded, no matter how many
      * partitions a snapshot contains.
      */
     private final ExecutorService mergeExecutor;
@@ -80,10 +82,20 @@ public class HazelcastMetricsSnapshotStateStore
     public HazelcastMetricsSnapshotStateStore(
             IMap<Long, Map<TaskLocation, SeaTunnelMetricsContext>> metricsImap,
             int partitionCount) {
-        this.metricsImap = metricsImap;
+        this(metricsImap, partitionCount, true);
+    }
+
+    public HazelcastMetricsSnapshotStateStore(
+            IMap<Long, Map<TaskLocation, SeaTunnelMetricsContext>> metricsImap,
+            int partitionCount,
+            boolean enableMasterFeatures) {
+        this.metricsImap = Objects.requireNonNull(metricsImap, "metricsImap");
         this.partitionCount = partitionCount;
-        this.mergeExecutor = createMergeExecutor(partitionCount);
-        initStats();
+        this.statsTrackingEnabled = enableMasterFeatures;
+        this.mergeExecutor = enableMasterFeatures ? createMergeExecutor(partitionCount) : null;
+        if (enableMasterFeatures) {
+            initStats();
+        }
     }
 
     @Override
@@ -200,8 +212,8 @@ public class HazelcastMetricsSnapshotStateStore
         updatePartition(
                 partition(taskLocation),
                 current -> {
-                    if (current == null) {
-                        return null;
+                    if (current == null || !current.containsKey(taskLocation)) {
+                        throw NoOpUpdateException.INSTANCE;
                     }
                     Map<TaskLocation, SeaTunnelMetricsContext> updated = new HashMap<>(current);
                     updated.remove(taskLocation);
@@ -216,7 +228,18 @@ public class HazelcastMetricsSnapshotStateStore
                     partition,
                     current -> {
                         if (current == null || current.isEmpty()) {
-                            return current;
+                            throw NoOpUpdateException.INSTANCE;
+                        }
+                        boolean hasMatchingEntry = false;
+                        for (TaskLocation taskLocation : current.keySet()) {
+                            if (pipelineLocation.equals(
+                                    taskLocation.getTaskGroupLocation().getPipelineLocation())) {
+                                hasMatchingEntry = true;
+                                break;
+                            }
+                        }
+                        if (!hasMatchingEntry) {
+                            throw NoOpUpdateException.INSTANCE;
                         }
                         Map<TaskLocation, SeaTunnelMetricsContext> updated = new HashMap<>(current);
                         updated.entrySet()
@@ -251,17 +274,32 @@ public class HazelcastMetricsSnapshotStateStore
 
     @Override
     public int size() {
-        return Math.toIntExact(taskSnapshotCount.get());
+        if (statsTrackingEnabled) {
+            return Math.toIntExact(taskSnapshotCount.get());
+        }
+        long total = 0L;
+        for (Map<TaskLocation, SeaTunnelMetricsContext> partitionMap : metricsImap.values()) {
+            if (partitionMap != null) {
+                total += partitionMap.size();
+            }
+        }
+        return Math.toIntExact(total);
     }
 
     @Override
     public boolean isEmpty() {
-        return taskSnapshotCount.get() == 0L;
+        if (statsTrackingEnabled) {
+            return taskSnapshotCount.get() == 0L;
+        }
+        return metricsImap.isEmpty();
     }
 
     @Override
     public int activePartitionKeyCount() {
-        return Math.toIntExact(activePartitionKeyCount.get());
+        if (statsTrackingEnabled) {
+            return Math.toIntExact(activePartitionKeyCount.get());
+        }
+        return metricsImap.size();
     }
 
     /**
@@ -277,23 +315,36 @@ public class HazelcastMetricsSnapshotStateStore
     private void updatePartition(
             long partition, UnaryOperator<Map<TaskLocation, SeaTunnelMetricsContext>> mutation) {
         AtomicInteger attempts = new AtomicInteger();
-        metricsImap.compute(
-                partition,
-                (ignored, current) -> {
-                    if (Thread.currentThread().isInterrupted()) {
-                        throw new SeaTunnelEngineException(
-                                "Interrupted while updating metrics partition " + partition);
-                    }
-                    if (attempts.getAndIncrement() >= MAX_UPDATE_ATTEMPTS) {
-                        throw new SeaTunnelEngineException(
-                                "Failed to update metrics partition "
-                                        + partition
-                                        + " after "
-                                        + MAX_UPDATE_ATTEMPTS
-                                        + " concurrent modifications");
-                    }
-                    return mutation.apply(current);
-                });
+        try {
+            metricsImap.compute(
+                    partition,
+                    (ignored, current) -> {
+                        if (Thread.currentThread().isInterrupted()) {
+                            throw new SeaTunnelEngineException(
+                                    "Interrupted while updating metrics partition " + partition);
+                        }
+                        if (attempts.getAndIncrement() >= MAX_UPDATE_ATTEMPTS) {
+                            throw new SeaTunnelEngineException(
+                                    "Failed to update metrics partition "
+                                            + partition
+                                            + " after "
+                                            + MAX_UPDATE_ATTEMPTS
+                                            + " concurrent modifications");
+                        }
+                        return mutation.apply(current);
+                    });
+        } catch (NoOpUpdateException ignored) {
+            // Partition had no matching entries; aborting before replace avoids a pointless CAS
+            // write, backup replication, and EntryEvent broadcast.
+        }
+    }
+
+    private static final class NoOpUpdateException extends RuntimeException {
+        private static final NoOpUpdateException INSTANCE = new NoOpUpdateException();
+
+        private NoOpUpdateException() {
+            super(null, null, false, false);
+        }
     }
 
     private long partition(TaskLocation taskLocation) {

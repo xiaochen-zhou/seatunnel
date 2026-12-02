@@ -165,10 +165,14 @@ public class SeaTunnelServer
         // TODO Determine whether to execute there method on the master node according to the deploy
         // type
 
+        boolean masterCapable =
+                seaTunnelConfig.getEngineConfig().getClusterRole()
+                        != EngineConfig.ClusterRole.WORKER;
         EngineStateStores stateStores =
                 new HazelcastEngineStateStores(
                         nodeEngine,
-                        seaTunnelConfig.getEngineConfig().getJobMetricsPartitionCount());
+                        seaTunnelConfig.getEngineConfig().getJobMetricsPartitionCount(),
+                        masterCapable);
         this.engineContext = SeaTunnelEngineContext.builder(stateStores).build();
 
         classLoaderService =

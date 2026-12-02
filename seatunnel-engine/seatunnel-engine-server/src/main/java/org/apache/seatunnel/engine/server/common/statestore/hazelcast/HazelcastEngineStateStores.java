@@ -19,8 +19,6 @@ package org.apache.seatunnel.engine.server.common.statestore.hazelcast;
 
 import org.apache.seatunnel.engine.server.common.statestore.AuthoritativeStateStores;
 import org.apache.seatunnel.engine.server.common.statestore.AuxiliaryStateStores;
-import org.apache.seatunnel.engine.server.common.statestore.DefaultAuthoritativeStateStores;
-import org.apache.seatunnel.engine.server.common.statestore.DefaultAuxiliaryStateStores;
 import org.apache.seatunnel.engine.server.common.statestore.EngineStateStores;
 import org.apache.seatunnel.engine.server.common.statestore.checkpoint.CheckpointOverviewStateStore;
 import org.apache.seatunnel.engine.server.common.statestore.checkpoint.hazelcast.HazelcastCheckpointOverviewStateStore;
@@ -29,6 +27,7 @@ import org.apache.seatunnel.engine.server.common.statestore.counter.hazelcast.Ha
 import org.apache.seatunnel.engine.server.common.statestore.metrics.MetricsSnapshotStateStore;
 import org.apache.seatunnel.engine.server.common.statestore.metrics.hazelcast.HazelcastMetricsSnapshotStateStore;
 
+import com.hazelcast.cluster.Member;
 import com.hazelcast.spi.impl.NodeEngine;
 
 import java.util.Objects;
@@ -48,65 +47,163 @@ public class HazelcastEngineStateStores implements EngineStateStores {
 
     private final NodeEngine nodeEngine;
     private final int metricsPartitionCount;
-    private volatile AuthoritativeStateStores authoritativeStateStores;
-    private volatile AuxiliaryStateStores auxiliaryStateStores;
+    private final boolean masterCapable;
+
+    private final Object metricsStoreLock = new Object();
+    private final Object checkpointOverviewStoreLock = new Object();
+    private final Object checkpointCounterStoreLock = new Object();
+    private final Object errorHandlerCounterStoreLock = new Object();
+
+    private volatile MetricsSnapshotStateStore metricsSnapshotStore;
+    private volatile CheckpointOverviewStateStore checkpointOverviewStateStore;
+    private volatile CounterStateStore<String> checkpointCounterStore;
+    private volatile CounterStateStore<String> errorHandlerCounterStore;
+
+    private final AuthoritativeStateStores authoritativeView = new LazyAuthoritativeStateStores();
+    private final AuxiliaryStateStores auxiliaryView = new LazyAuxiliaryStateStores();
 
     public HazelcastEngineStateStores(NodeEngine nodeEngine, int metricsPartitionCount) {
+        this(nodeEngine, metricsPartitionCount, !isLiteMember(nodeEngine));
+    }
+
+    public HazelcastEngineStateStores(
+            NodeEngine nodeEngine, int metricsPartitionCount, boolean masterCapable) {
         Objects.requireNonNull(nodeEngine, "nodeEngine");
         this.nodeEngine = nodeEngine;
         this.metricsPartitionCount = metricsPartitionCount;
+        this.masterCapable = masterCapable && !isLiteMember(nodeEngine);
     }
 
-    private void ensureInitialized() {
-        if (authoritativeStateStores != null && auxiliaryStateStores != null) {
-            return;
-        }
-        synchronized (this) {
-            if (authoritativeStateStores != null && auxiliaryStateStores != null) {
-                return;
-            }
+    private static boolean isLiteMember(NodeEngine nodeEngine) {
+        Member localMember = nodeEngine.getLocalMember();
+        return localMember != null && localMember.isLiteMember();
+    }
 
-            MetricsSnapshotStateStore metricsSnapshotStore =
-                    new HazelcastMetricsSnapshotStateStore(
-                            nodeEngine.getHazelcastInstance().getMap(RUNNING_JOB_METRICS),
-                            metricsPartitionCount);
-            CounterStateStore<String> checkpointCounterStore =
-                    new HazelcastCounterStateStore<>(
-                            nodeEngine.getHazelcastInstance().getMap(CHECKPOINT_ID));
-            CounterStateStore<String> errorHandlerCounterStore =
-                    new HazelcastCounterStateStore<>(
-                            nodeEngine.getHazelcastInstance().getMap(ERROR_HANDLER_COUNTER));
-            CheckpointOverviewStateStore checkpointOverviewStateStore =
-                    new HazelcastCheckpointOverviewStateStore(
-                            nodeEngine.getHazelcastInstance().getMap(CHECKPOINT_MONITOR));
-            this.authoritativeStateStores =
-                    new DefaultAuthoritativeStateStores(
-                            checkpointCounterStore, errorHandlerCounterStore);
-            this.auxiliaryStateStores =
-                    new DefaultAuxiliaryStateStores(
-                            metricsSnapshotStore, checkpointOverviewStateStore);
+    private MetricsSnapshotStateStore getOrCreateMetricsSnapshotStore() {
+        MetricsSnapshotStateStore store = metricsSnapshotStore;
+        if (store != null) {
+            return store;
+        }
+        synchronized (metricsStoreLock) {
+            if (metricsSnapshotStore == null) {
+                metricsSnapshotStore =
+                        new HazelcastMetricsSnapshotStateStore(
+                                nodeEngine.getHazelcastInstance().getMap(RUNNING_JOB_METRICS),
+                                metricsPartitionCount,
+                                masterCapable);
+            }
+            return metricsSnapshotStore;
+        }
+    }
+
+    private CheckpointOverviewStateStore getOrCreateCheckpointOverviewStore() {
+        CheckpointOverviewStateStore store = checkpointOverviewStateStore;
+        if (store != null) {
+            return store;
+        }
+        synchronized (checkpointOverviewStoreLock) {
+            if (checkpointOverviewStateStore == null) {
+                checkpointOverviewStateStore =
+                        new HazelcastCheckpointOverviewStateStore(
+                                nodeEngine.getHazelcastInstance().getMap(CHECKPOINT_MONITOR),
+                                masterCapable);
+            }
+            return checkpointOverviewStateStore;
+        }
+    }
+
+    private CounterStateStore<String> getOrCreateCheckpointCounterStore() {
+        CounterStateStore<String> store = checkpointCounterStore;
+        if (store != null) {
+            return store;
+        }
+        synchronized (checkpointCounterStoreLock) {
+            if (checkpointCounterStore == null) {
+                checkpointCounterStore =
+                        new HazelcastCounterStateStore<>(
+                                nodeEngine.getHazelcastInstance().getMap(CHECKPOINT_ID));
+            }
+            return checkpointCounterStore;
+        }
+    }
+
+    private CounterStateStore<String> getOrCreateErrorHandlerCounterStore() {
+        CounterStateStore<String> store = errorHandlerCounterStore;
+        if (store != null) {
+            return store;
+        }
+        synchronized (errorHandlerCounterStoreLock) {
+            if (errorHandlerCounterStore == null) {
+                errorHandlerCounterStore =
+                        new HazelcastCounterStateStore<>(
+                                nodeEngine.getHazelcastInstance().getMap(ERROR_HANDLER_COUNTER));
+            }
+            return errorHandlerCounterStore;
         }
     }
 
     @Override
     public AuthoritativeStateStores authoritative() {
-        ensureInitialized();
-        return authoritativeStateStores;
+        return authoritativeView;
     }
 
     @Override
     public AuxiliaryStateStores auxiliary() {
-        ensureInitialized();
-        return auxiliaryStateStores;
+        return auxiliaryView;
     }
 
     @Override
     public void close() {
-        if (auxiliaryStateStores != null) {
-            auxiliaryStateStores.close();
+        closeIfPossible(checkpointOverviewStateStore);
+        closeIfPossible(metricsSnapshotStore);
+        closeIfPossible(errorHandlerCounterStore);
+        closeIfPossible(checkpointCounterStore);
+    }
+
+    private static void closeIfPossible(Object store) {
+        if (!(store instanceof AutoCloseable)) {
+            return;
         }
-        if (authoritativeStateStores != null) {
-            authoritativeStateStores.close();
+        try {
+            ((AutoCloseable) store).close();
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to close state store", e);
+        }
+    }
+
+    private final class LazyAuthoritativeStateStores implements AuthoritativeStateStores {
+        @Override
+        public CounterStateStore<String> checkpointCounterStore() {
+            return getOrCreateCheckpointCounterStore();
+        }
+
+        @Override
+        public CounterStateStore<String> errorHandlerCounterStore() {
+            return getOrCreateErrorHandlerCounterStore();
+        }
+
+        @Override
+        public void close() {
+            closeIfPossible(errorHandlerCounterStore);
+            closeIfPossible(checkpointCounterStore);
+        }
+    }
+
+    private final class LazyAuxiliaryStateStores implements AuxiliaryStateStores {
+        @Override
+        public MetricsSnapshotStateStore metricsSnapshotStore() {
+            return getOrCreateMetricsSnapshotStore();
+        }
+
+        @Override
+        public CheckpointOverviewStateStore checkpointOverviewStateStore() {
+            return getOrCreateCheckpointOverviewStore();
+        }
+
+        @Override
+        public void close() {
+            closeIfPossible(checkpointOverviewStateStore);
+            closeIfPossible(metricsSnapshotStore);
         }
     }
 }

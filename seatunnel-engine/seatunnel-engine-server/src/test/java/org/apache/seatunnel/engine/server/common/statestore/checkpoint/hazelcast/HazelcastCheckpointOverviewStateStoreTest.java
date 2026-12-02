@@ -32,11 +32,19 @@ import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
+import com.hazelcast.map.listener.MapListener;
 
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 class HazelcastCheckpointOverviewStateStoreTest {
 
@@ -95,6 +103,36 @@ class HazelcastCheckpointOverviewStateStoreTest {
         store.remove(1L);
 
         awaitOverviewStats(store, 1L, 1L, 1L, 1);
+    }
+
+    @Test
+    void disabledStatsTrackingShouldNotRegisterEntryListenerOrScanMap() {
+        IMap<Long, CheckpointOverview> iMap =
+                hazelcastInstance.getMap("checkpoint-overview-no-listener");
+        iMap.clear();
+        IMap<Long, CheckpointOverview> spied = spy(iMap);
+
+        try (HazelcastCheckpointOverviewStateStore store =
+                new HazelcastCheckpointOverviewStateStore(spied, false)) {
+            verify(spied, never()).addEntryListener(any(MapListener.class), anyBoolean());
+            verify(spied, never()).forEach(any(BiConsumer.class));
+
+            store.updateOverview(
+                    10L,
+                    1,
+                    pipeline -> {
+                        pipeline.getInProgress()
+                                .add(
+                                        new InProgressCheckpoint(
+                                                1L, CheckpointType.CHECKPOINT_TYPE, 10L, 0, 2));
+                        pipeline.addHistory(historyEntry(10L, 1, 2L), 8);
+                    });
+            assertFalse(store.isEmpty());
+            assertEquals(1, store.size());
+            assertEquals(1L, store.getOverviewJobCount());
+            assertEquals(1L, store.getInProgressCheckpointCount());
+            assertEquals(1L, store.getRetainedHistoryCount());
+        }
     }
 
     private static void awaitOverviewStats(
