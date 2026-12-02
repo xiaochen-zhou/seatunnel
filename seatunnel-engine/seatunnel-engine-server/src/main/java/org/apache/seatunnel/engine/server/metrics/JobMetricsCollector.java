@@ -26,64 +26,77 @@ import com.hazelcast.internal.metrics.collectors.MetricsCollector;
 import com.hazelcast.internal.metrics.impl.MetricsCompressor;
 import com.hazelcast.logging.ILogger;
 
+import java.util.Collection;
 import java.util.Collections;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.UnaryOperator;
-import java.util.stream.Collectors;
 
 public class JobMetricsCollector implements MetricsCollector {
 
-    private final List<String> taskGroupLocationStrs;
+    private final Set<String> taskGroupLocationStrs;
+    private final boolean filterByLocation;
     private final MetricsCompressor compressor;
     private final ILogger logger;
     private final UnaryOperator<MetricDescriptor> addPrefixFn;
 
-    public JobMetricsCollector(TaskGroupLocation taskGroupLocation, Member member, ILogger logger) {
+    public JobMetricsCollector(Member member, ILogger logger) {
         Objects.requireNonNull(member, "member");
         this.logger = Objects.requireNonNull(logger, "logger");
 
-        this.taskGroupLocationStrs = Collections.singletonList(taskGroupLocation.toString());
+        this.taskGroupLocationStrs = Collections.emptySet();
+        this.filterByLocation = false;
+        this.addPrefixFn = JobMetricsUtil.addMemberPrefixFn(member);
+        this.compressor = new MetricsCompressor();
+    }
+
+    public JobMetricsCollector(TaskGroupLocation taskGroupLocation, Member member, ILogger logger) {
+        Objects.requireNonNull(taskGroupLocation, "taskGroupLocation");
+        Objects.requireNonNull(member, "member");
+        this.logger = Objects.requireNonNull(logger, "logger");
+
+        this.taskGroupLocationStrs = Collections.singleton(taskGroupLocation.toString());
+        this.filterByLocation = true;
         this.addPrefixFn = JobMetricsUtil.addMemberPrefixFn(member);
         this.compressor = new MetricsCompressor();
     }
 
     public JobMetricsCollector(
-            List<TaskGroupLocation> taskGroupLocations, Member member, ILogger logger) {
+            Collection<TaskGroupLocation> taskGroupLocations, Member member, ILogger logger) {
+        Objects.requireNonNull(taskGroupLocations, "taskGroupLocations");
         Objects.requireNonNull(member, "member");
         this.logger = Objects.requireNonNull(logger, "logger");
 
-        this.taskGroupLocationStrs =
-                taskGroupLocations.stream()
-                        .map(TaskGroupLocation::toString)
-                        .collect(Collectors.toList());
+        Set<String> locationStrs = new HashSet<>(taskGroupLocations.size());
+        for (TaskGroupLocation location : taskGroupLocations) {
+            if (location != null) {
+                locationStrs.add(location.toString());
+            }
+        }
+        this.taskGroupLocationStrs = locationStrs;
+        this.filterByLocation = true;
         this.addPrefixFn = JobMetricsUtil.addMemberPrefixFn(member);
         this.compressor = new MetricsCompressor();
     }
 
     @Override
     public void collectLong(MetricDescriptor descriptor, long value) {
-        String taskGroupLocationStr =
-                JobMetricsUtil.getTaskGroupLocationFromMetricsDescriptor(descriptor);
-        if (taskGroupLocationStrs.contains(taskGroupLocationStr)) {
+        if (matches(descriptor)) {
             compressor.addLong(addPrefixFn.apply(descriptor), value);
         }
     }
 
     @Override
     public void collectDouble(MetricDescriptor descriptor, double value) {
-        String taskGroupLocationStr =
-                JobMetricsUtil.getTaskGroupLocationFromMetricsDescriptor(descriptor);
-        if (taskGroupLocationStrs.contains(taskGroupLocationStr)) {
+        if (matches(descriptor)) {
             compressor.addDouble(addPrefixFn.apply(descriptor), value);
         }
     }
 
     @Override
     public void collectException(MetricDescriptor descriptor, Exception e) {
-        String taskGroupLocationStr =
-                JobMetricsUtil.getTaskGroupLocationFromMetricsDescriptor(descriptor);
-        if (taskGroupLocationStrs.contains(taskGroupLocationStr)) {
+        if (matches(descriptor)) {
             logger.warning("Exception when rendering job metrics: " + e, e);
         }
     }
@@ -93,5 +106,14 @@ public class JobMetricsCollector implements MetricsCollector {
 
     public RawJobMetrics getMetrics() {
         return RawJobMetrics.of(compressor.getBlobAndReset());
+    }
+
+    private boolean matches(MetricDescriptor descriptor) {
+        if (!filterByLocation) {
+            return true;
+        }
+        String taskGroupLocationStr =
+                JobMetricsUtil.getTaskGroupLocationFromMetricsDescriptor(descriptor);
+        return taskGroupLocationStr != null && taskGroupLocationStrs.contains(taskGroupLocationStr);
     }
 }

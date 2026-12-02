@@ -63,8 +63,12 @@ import org.apache.commons.collections4.CollectionUtils;
 import com.hazelcast.instance.impl.NodeState;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
 import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricTarget;
 import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.internal.metrics.MetricsRegistry;
+import com.hazelcast.internal.metrics.ProbeLevel;
+import com.hazelcast.internal.metrics.ProbeUnit;
+import com.hazelcast.internal.metrics.collectors.MetricsCollector;
 import com.hazelcast.internal.serialization.Data;
 import com.hazelcast.jet.impl.execution.init.CustomClassLoadedObject;
 import com.hazelcast.logging.ILogger;
@@ -81,6 +85,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -198,6 +203,14 @@ public class TaskExecutionService implements DynamicMetricsProvider {
      * that have completed but have not been cleaned up yet.
      */
     private final ConcurrentMap<TaskGroupLocation, TaskGroupContext> finishedExecutionContexts =
+            new ConcurrentHashMap<>();
+
+    /**
+     * Secondary index mapping job ID to task group locations currently tracked in {@link
+     * #executionContexts} or {@link #finishedExecutionContexts}, enabling O(1) lookup by job ID
+     * during targeted metrics collection.
+     */
+    private final ConcurrentMap<Long, Set<TaskGroupLocation>> jobTaskGroupLocations =
             new ConcurrentHashMap<>();
 
     /**
@@ -732,6 +745,7 @@ public class TaskExecutionService implements DynamicMetricsProvider {
             taskAsyncFunctionFuture.put(context, new ConcurrentHashMap<>());
             timerFlushFutures.put(context, new ConcurrentHashMap<>());
             executionContexts.put(taskGroupLocation, context);
+            registerJobTaskGroupLocation(taskGroupLocation);
             contextPublished = true;
             onContextPublished.run();
             submitThreadShareTask(executionTracker, byCooperation.get(true));
@@ -899,6 +913,187 @@ public class TaskExecutionService implements DynamicMetricsProvider {
      */
     public void notifyCleanTaskGroupContext(TaskGroupLocation taskGroupLocation) {
         finishedExecutionContexts.remove(taskGroupLocation);
+        unregisterJobTaskGroupLocationIfAbsent(taskGroupLocation);
+    }
+
+    /**
+     * Collects metrics directly for the given task group locations without scanning Hazelcast's
+     * global {@link MetricsRegistry} or unrelated jobs on this worker.
+     */
+    public void collectMetrics(
+            Collection<TaskGroupLocation> taskGroupLocations, MetricsCollector metricsCollector) {
+        if (taskGroupLocations == null || taskGroupLocations.isEmpty()) {
+            return;
+        }
+        Objects.requireNonNull(metricsCollector, "metricsCollector");
+        MetricsRegistry registry = nodeEngine.getMetricsRegistry();
+        MetricDescriptor serviceDescriptor = newServiceMetricDescriptor(registry);
+        MetricsCollectionContext collectionContext =
+                new DirectMetricsCollectionContext(
+                        metricsCollector, registry.minimumLevel(), null, logger);
+        Set<TaskGroupLocation> visited =
+                taskGroupLocations.size() > 1 ? new HashSet<>(taskGroupLocations.size()) : null;
+        for (TaskGroupLocation taskGroupLocation : taskGroupLocations) {
+            if (taskGroupLocation == null) {
+                continue;
+            }
+            if (visited != null && !visited.add(taskGroupLocation)) {
+                continue;
+            }
+            TaskGroupContext taskGroupContext = resolveTaskGroupContext(taskGroupLocation);
+            if (taskGroupContext != null) {
+                collectTaskGroupMetrics(
+                        taskGroupLocation,
+                        taskGroupContext,
+                        serviceDescriptor,
+                        collectionContext,
+                        metricsCollector);
+            }
+        }
+    }
+
+    /**
+     * Collects metrics directly for the specified job IDs without scanning Hazelcast's global
+     * {@link MetricsRegistry} or unrelated jobs on this worker.
+     */
+    public void collectMetricsByJobIds(Set<Long> jobIds, MetricsCollector metricsCollector) {
+        collectMetricsByJobIds(jobIds, null, metricsCollector);
+    }
+
+    /**
+     * Collects metrics directly for the specified job IDs, optionally filtering metrics by name
+     * prefixes before creating per-metric descriptors.
+     */
+    public void collectMetricsByJobIds(
+            Set<Long> jobIds, String[] metricNamePrefixes, MetricsCollector metricsCollector) {
+        if (jobIds == null || jobIds.isEmpty()) {
+            return;
+        }
+        Objects.requireNonNull(metricsCollector, "metricsCollector");
+        MetricsRegistry registry = nodeEngine.getMetricsRegistry();
+        MetricDescriptor serviceDescriptor = newServiceMetricDescriptor(registry);
+        MetricsCollectionContext collectionContext =
+                new DirectMetricsCollectionContext(
+                        metricsCollector, registry.minimumLevel(), metricNamePrefixes, logger);
+
+        if (jobIds.size() <= jobTaskGroupLocations.size()) {
+            for (Long jobId : jobIds) {
+                if (jobId == null) {
+                    continue;
+                }
+                collectLocationsMetrics(
+                        jobTaskGroupLocations.get(jobId),
+                        serviceDescriptor,
+                        collectionContext,
+                        metricsCollector);
+            }
+        } else {
+            for (Map.Entry<Long, Set<TaskGroupLocation>> entry : jobTaskGroupLocations.entrySet()) {
+                if (jobIds.contains(entry.getKey())) {
+                    collectLocationsMetrics(
+                            entry.getValue(),
+                            serviceDescriptor,
+                            collectionContext,
+                            metricsCollector);
+                }
+            }
+        }
+    }
+
+    private void collectLocationsMetrics(
+            Set<TaskGroupLocation> locations,
+            MetricDescriptor serviceDescriptor,
+            MetricsCollectionContext collectionContext,
+            MetricsCollector metricsCollector) {
+        if (locations == null || locations.isEmpty()) {
+            return;
+        }
+        for (TaskGroupLocation taskGroupLocation : locations) {
+            TaskGroupContext taskGroupContext = resolveTaskGroupContext(taskGroupLocation);
+            if (taskGroupContext != null) {
+                collectTaskGroupMetrics(
+                        taskGroupLocation,
+                        taskGroupContext,
+                        serviceDescriptor,
+                        collectionContext,
+                        metricsCollector);
+            }
+        }
+    }
+
+    private TaskGroupContext resolveTaskGroupContext(TaskGroupLocation taskGroupLocation) {
+        TaskGroupContext taskGroupContext = executionContexts.get(taskGroupLocation);
+        if (taskGroupContext == null) {
+            taskGroupContext = finishedExecutionContexts.get(taskGroupLocation);
+        }
+        return taskGroupContext;
+    }
+
+    private MetricDescriptor newServiceMetricDescriptor(MetricsRegistry registry) {
+        return registry.newMetricDescriptor()
+                .withTag(MetricTags.SERVICE, this.getClass().getSimpleName());
+    }
+
+    private void registerJobTaskGroupLocation(TaskGroupLocation taskGroupLocation) {
+        jobTaskGroupLocations.compute(
+                taskGroupLocation.getJobId(),
+                (ignored, locations) -> {
+                    if (!executionContexts.containsKey(taskGroupLocation)
+                            && !finishedExecutionContexts.containsKey(taskGroupLocation)) {
+                        return locations;
+                    }
+                    Set<TaskGroupLocation> target =
+                            locations != null ? locations : ConcurrentHashMap.newKeySet();
+                    target.add(taskGroupLocation);
+                    return target;
+                });
+    }
+
+    private void unregisterJobTaskGroupLocationIfAbsent(TaskGroupLocation taskGroupLocation) {
+        jobTaskGroupLocations.computeIfPresent(
+                taskGroupLocation.getJobId(),
+                (ignored, locations) -> {
+                    if (!executionContexts.containsKey(taskGroupLocation)
+                            && !finishedExecutionContexts.containsKey(taskGroupLocation)) {
+                        locations.remove(taskGroupLocation);
+                    }
+                    return locations.isEmpty() ? null : locations;
+                });
+    }
+
+    private void collectTaskGroupMetrics(
+            TaskGroupLocation taskGroupLocation,
+            TaskGroupContext taskGroupContext,
+            MetricDescriptor serviceDescriptor,
+            MetricsCollectionContext context,
+            MetricsCollector metricsCollector) {
+        MetricDescriptor taskGroupDescriptor =
+                serviceDescriptor
+                        .copy()
+                        .withTag(TASK_GROUP_LOCATION, taskGroupLocation.toString())
+                        .withTag(JOB_ID, String.valueOf(taskGroupLocation.getJobId()))
+                        .withTag(PIPELINE_ID, String.valueOf(taskGroupLocation.getPipelineId()))
+                        .withTag(TASK_GROUP_ID, String.valueOf(taskGroupLocation.getTaskGroupId()));
+        taskGroupContext
+                .getTaskGroup()
+                .getTasks()
+                .forEach(
+                        task -> {
+                            Long taskID = task.getTaskID();
+                            MetricDescriptor taskDescriptor =
+                                    taskGroupDescriptor
+                                            .copy()
+                                            .withTag(TASK_ID, String.valueOf(taskID));
+                            if (metricsCollector == null) {
+                                task.provideDynamicMetrics(taskDescriptor, context);
+                                return;
+                            }
+                            try {
+                                task.provideDynamicMetrics(taskDescriptor, context);
+                            } catch (Exception e) {
+                                metricsCollector.collectException(taskDescriptor, e);
+                            }
+                        });
     }
 
     @Override
@@ -911,36 +1106,114 @@ public class TaskExecutionService implements DynamicMetricsProvider {
             contextMap.putAll(finishedExecutionContexts);
             contextMap.putAll(executionContexts);
             contextMap.forEach(
-                    (taskGroupLocation, taskGroupContext) -> {
-                        MetricDescriptor copy2 =
-                                copy1.copy()
-                                        .withTag(TASK_GROUP_LOCATION, taskGroupLocation.toString())
-                                        .withTag(
-                                                JOB_ID,
-                                                String.valueOf(taskGroupLocation.getJobId()))
-                                        .withTag(
-                                                PIPELINE_ID,
-                                                String.valueOf(taskGroupLocation.getPipelineId()))
-                                        .withTag(
-                                                TASK_GROUP_ID,
-                                                String.valueOf(taskGroupLocation.getTaskGroupId()));
-                        taskGroupContext
-                                .getTaskGroup()
-                                .getTasks()
-                                .forEach(
-                                        task -> {
-                                            Long taskID = task.getTaskID();
-                                            MetricDescriptor copy3 =
-                                                    copy2.copy()
-                                                            .withTag(
-                                                                    TASK_ID,
-                                                                    String.valueOf(taskID));
-                                            task.provideDynamicMetrics(copy3, context);
-                                        });
-                    });
+                    (taskGroupLocation, taskGroupContext) ->
+                            collectTaskGroupMetrics(
+                                    taskGroupLocation, taskGroupContext, copy1, context, null));
         } catch (Throwable t) {
             logger.warning("Dynamic metric collection failed", t);
             throw t;
+        }
+    }
+
+    private static final class DirectMetricsCollectionContext implements MetricsCollectionContext {
+
+        private final MetricsCollector collector;
+        private final ProbeLevel minimumLevel;
+        private final String[] metricNamePrefixes;
+        private final ILogger logger;
+
+        private DirectMetricsCollectionContext(
+                MetricsCollector collector,
+                ProbeLevel minimumLevel,
+                String[] metricNamePrefixes,
+                ILogger logger) {
+            this.collector = collector;
+            this.minimumLevel = minimumLevel != null ? minimumLevel : ProbeLevel.INFO;
+            this.metricNamePrefixes =
+                    metricNamePrefixes != null && metricNamePrefixes.length > 0
+                            ? metricNamePrefixes
+                            : null;
+            this.logger = logger;
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, Object source) {
+            logger.warning(
+                    "Direct metrics collection does not support reflective object probe source: "
+                            + (source != null ? source.getClass().getName() : "null"));
+        }
+
+        @Override
+        public void collect(
+                MetricDescriptor descriptor,
+                String name,
+                ProbeLevel level,
+                ProbeUnit unit,
+                long value) {
+            if (!level.isEnabled(minimumLevel) || !matchesMetricNamePrefix(name)) {
+                return;
+            }
+            MetricDescriptor target = descriptor.copy().withUnit(unit).withMetric(name);
+            adjustExclusionsWithLevel(target, level);
+            collector.collectLong(target, value);
+        }
+
+        @Override
+        public void collect(
+                MetricDescriptor descriptor,
+                String name,
+                ProbeLevel level,
+                ProbeUnit unit,
+                double value) {
+            if (!level.isEnabled(minimumLevel) || !matchesMetricNamePrefix(name)) {
+                return;
+            }
+            MetricDescriptor target = descriptor.copy().withUnit(unit).withMetric(name);
+            adjustExclusionsWithLevel(target, level);
+            collector.collectDouble(target, value);
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, long value) {
+            if (!matchesMetricNamePrefix(descriptor.metric())) {
+                return;
+            }
+            collector.collectLong(descriptor, value);
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, double value) {
+            if (!matchesMetricNamePrefix(descriptor.metric())) {
+                return;
+            }
+            collector.collectDouble(descriptor, value);
+        }
+
+        private boolean matchesMetricNamePrefix(String metricName) {
+            if (metricNamePrefixes == null) {
+                return true;
+            }
+            if (metricName == null) {
+                return false;
+            }
+            for (String prefix : metricNamePrefixes) {
+                if (prefix != null && metricName.startsWith(prefix)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void adjustExclusionsWithLevel(
+                MetricDescriptor descriptor, ProbeLevel level) {
+            if (ProbeLevel.DEBUG != level) {
+                return;
+            }
+            if (descriptor.excludedTargets().contains(MetricTarget.DIAGNOSTICS)) {
+                descriptor.withExcludedTargets(MetricTarget.ALL_TARGETS);
+            } else {
+                descriptor.withExcludedTargets(MetricTarget.ALL_TARGETS_BUT_DIAGNOSTICS);
+            }
         }
     }
 

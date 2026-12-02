@@ -18,6 +18,8 @@
 package org.apache.seatunnel.engine.server.task.operation;
 
 import org.apache.seatunnel.api.common.metrics.RawJobMetrics;
+import org.apache.seatunnel.engine.server.SeaTunnelServer;
+import org.apache.seatunnel.engine.server.TaskExecutionService;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
 import org.apache.seatunnel.engine.server.metrics.JobMetricsCollector;
 import org.apache.seatunnel.engine.server.serializable.TaskDataSerializerHook;
@@ -64,9 +66,22 @@ public class GetTaskGroupMetricsOperation extends Operation implements Identifie
         }
 
         JobMetricsCollector metricsRenderer =
-                new JobMetricsCollector(taskGroupLocations, nodeEngine.getLocalMember(), logger);
-        nodeEngine.getMetricsRegistry().collect(metricsRenderer);
+                new JobMetricsCollector(nodeEngine.getLocalMember(), logger);
+        if (taskGroupLocations != null && !taskGroupLocations.isEmpty()) {
+            TaskExecutionService taskExecutionService = resolveTaskExecutionService(nodeEngine);
+            if (taskExecutionService != null) {
+                taskExecutionService.collectMetrics(taskGroupLocations, metricsRenderer);
+            }
+        }
         response = metricsRenderer.getMetrics();
+    }
+
+    private TaskExecutionService resolveTaskExecutionService(NodeEngineImpl nodeEngine) {
+        SeaTunnelServer server = getService();
+        if (server == null) {
+            server = nodeEngine.getService(SeaTunnelServer.SERVICE_NAME);
+        }
+        return server != null ? server.getTaskExecutionService() : null;
     }
 
     @Override
