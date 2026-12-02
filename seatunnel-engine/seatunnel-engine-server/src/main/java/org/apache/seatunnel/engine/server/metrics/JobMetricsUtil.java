@@ -50,12 +50,7 @@ public final class JobMetricsUtil {
     private JobMetricsUtil() {}
 
     public static String getTaskGroupLocationFromMetricsDescriptor(MetricDescriptor descriptor) {
-        for (int i = 0; i < descriptor.tagCount(); i++) {
-            if (MetricTags.TASK_GROUP_LOCATION.equals(descriptor.tag(i))) {
-                return descriptor.tagValue(i);
-            }
-        }
-        return null;
+        return descriptor.tagValue(MetricTags.TASK_GROUP_LOCATION);
     }
 
     public static UnaryOperator<MetricDescriptor> addMemberPrefixFn(Member member) {
