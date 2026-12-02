@@ -45,6 +45,7 @@ public class HazelcastCheckpointOverviewStateStore
         implements CheckpointOverviewStateStore, AutoCloseable {
 
     private final IMap<Long, CheckpointOverview> overviewMap;
+    private final boolean statsTrackingEnabled;
     private final AtomicLong overviewJobCount = new AtomicLong();
     private final AtomicLong inProgressCheckpointCount = new AtomicLong();
     private final AtomicLong retainedHistoryCount = new AtomicLong();
@@ -55,8 +56,16 @@ public class HazelcastCheckpointOverviewStateStore
     private volatile UUID overviewListenerId;
 
     public HazelcastCheckpointOverviewStateStore(IMap<Long, CheckpointOverview> overviewMap) {
+        this(overviewMap, true);
+    }
+
+    public HazelcastCheckpointOverviewStateStore(
+            IMap<Long, CheckpointOverview> overviewMap, boolean enableStatsTracking) {
         this.overviewMap = Objects.requireNonNull(overviewMap, "overviewMap");
-        initStats();
+        this.statsTrackingEnabled = enableStatsTracking;
+        if (enableStatsTracking) {
+            initStats();
+        }
     }
 
     @Override
@@ -86,12 +95,18 @@ public class HazelcastCheckpointOverviewStateStore
 
     @Override
     public boolean isEmpty() {
-        return overviewJobCount.get() == 0L;
+        if (statsTrackingEnabled) {
+            return overviewJobCount.get() == 0L;
+        }
+        return overviewMap.isEmpty();
     }
 
     @Override
     public int size() {
-        return Math.toIntExact(overviewJobCount.get());
+        if (statsTrackingEnabled) {
+            return Math.toIntExact(overviewJobCount.get());
+        }
+        return overviewMap.size();
     }
 
     @Override
@@ -111,17 +126,32 @@ public class HazelcastCheckpointOverviewStateStore
 
     @Override
     public long getOverviewJobCount() {
-        return overviewJobCount.get();
+        if (statsTrackingEnabled) {
+            return overviewJobCount.get();
+        }
+        return overviewMap.size();
     }
 
     @Override
     public long getInProgressCheckpointCount() {
-        return inProgressCheckpointCount.get();
+        if (statsTrackingEnabled) {
+            return inProgressCheckpointCount.get();
+        }
+        return overviewMap.values().stream()
+                .filter(Objects::nonNull)
+                .mapToLong(this::getInProgressCount)
+                .sum();
     }
 
     @Override
     public long getRetainedHistoryCount() {
-        return retainedHistoryCount.get();
+        if (statsTrackingEnabled) {
+            return retainedHistoryCount.get();
+        }
+        return overviewMap.values().stream()
+                .filter(Objects::nonNull)
+                .mapToLong(this::getHistoryCount)
+                .sum();
     }
 
     @Override

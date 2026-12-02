@@ -33,12 +33,16 @@ import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
+import com.hazelcast.map.listener.EntryUpdatedListener;
+import com.hazelcast.map.listener.MapListener;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.LongConsumer;
 
@@ -49,10 +53,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /**
  * Covers metrics snapshot persistence and bounded mutation retries against real Hazelcast buckets.
@@ -402,6 +409,56 @@ class HazelcastMetricsSnapshotStateStoreTest {
                             IllegalStateException.class,
                             () -> applyMutation(store, target, mutation)));
             assertCounterValue(1, store.get(target));
+        }
+    }
+
+    @Test
+    void workerModeShouldNotRegisterEntryListenerOrScanMap() {
+        IMap<Long, Map<TaskLocation, SeaTunnelMetricsContext>> iMap =
+                hazelcastInstance.getMap("metrics-snapshot-worker-mode");
+        iMap.clear();
+        IMap<Long, Map<TaskLocation, SeaTunnelMetricsContext>> spied = spy(iMap);
+
+        TaskLocation taskOne = taskLocation(21L, 1, 10L, 0L, 0);
+        try (HazelcastMetricsSnapshotStateStore store =
+                new HazelcastMetricsSnapshotStateStore(spied, 8, false)) {
+            verify(spied, never()).addEntryListener(any(MapListener.class), anyBoolean());
+            verify(spied, never()).forEach(any(BiConsumer.class));
+
+            store.merge(singletonSnapshot(taskOne, metricsContextWithCounterValue(7)));
+            assertCounterValue(7, store.get(taskOne));
+            assertEquals(1, store.size());
+            assertEquals(1, store.activePartitionKeyCount());
+
+            store.remove(taskOne);
+            assertNull(store.get(taskOne));
+            assertTrue(store.isEmpty());
+        }
+    }
+
+    @Test
+    void removePipelineShouldNotRewriteUntouchedPartitions() {
+        IMap<Long, Map<TaskLocation, SeaTunnelMetricsContext>> iMap =
+                hazelcastInstance.getMap("metrics-snapshot-noop-remove-pipeline");
+        iMap.clear();
+        AtomicInteger updateEvents = new AtomicInteger();
+        UUID listenerId =
+                iMap.addEntryListener(
+                        (EntryUpdatedListener<Long, Map<TaskLocation, SeaTunnelMetricsContext>>)
+                                event -> updateEvents.incrementAndGet(),
+                        false);
+        try (HazelcastMetricsSnapshotStateStore store =
+                new HazelcastMetricsSnapshotStateStore(iMap, 8, false)) {
+            TaskLocation kept = taskLocation(30L, 1, 100L, 0L, 0);
+            store.merge(singletonSnapshot(kept, metricsContextWithCounterValue(42)));
+            updateEvents.set(0);
+
+            store.removePipeline(new PipelineLocation(999L, 9));
+
+            assertEquals(0, updateEvents.get());
+            assertCounterValue(42, store.get(kept));
+        } finally {
+            iMap.removeEntryListener(listenerId);
         }
     }
 
