@@ -32,10 +32,14 @@ import org.apache.paimon.table.sink.TableCommitImpl;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
@@ -58,29 +62,58 @@ public class PaimonAggregatedCommitter
     @Override
     public List<PaimonAggregatedCommitInfo> commit(
             List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) throws IOException {
+        return commitInternal(aggregatedCommitInfo, false);
+    }
+
+    @Override
+    public List<PaimonAggregatedCommitInfo> restoreCommit(
+            List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) throws IOException {
+        return commitInternal(aggregatedCommitInfo, true);
+    }
+
+    private List<PaimonAggregatedCommitInfo> commitInternal(
+            List<PaimonAggregatedCommitInfo> aggregatedCommitInfo, boolean restore) {
+        if (aggregatedCommitInfo == null || aggregatedCommitInfo.isEmpty()) {
+            return Collections.emptyList();
+        }
         aggregatedCommitInfo.stream()
-                .collect(Collectors.groupingBy(PaimonAggregatedCommitInfo::getCommitUser))
-                .forEach(this::commit);
+                .filter(Objects::nonNull)
+                .filter(info -> info.getCommitUser() != null)
+                .collect(
+                        Collectors.groupingBy(
+                                PaimonAggregatedCommitInfo::getCommitUser,
+                                LinkedHashMap::new,
+                                Collectors.toList()))
+                .forEach((commitUser, infos) -> commit(commitUser, infos, restore));
         return Collections.emptyList();
     }
 
-    private void commit(String commitUser, List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) {
+    private void commit(
+            String commitUser,
+            List<PaimonAggregatedCommitInfo> aggregatedCommitInfo,
+            boolean restore) {
+        Map<Long, List<CommitMessage>> committablesMap = mergeCommittables(aggregatedCommitInfo);
+        if (committablesMap.isEmpty()) {
+            return;
+        }
         try (TableCommitImpl tableCommit = table.newCommit(commitUser)) {
             PaimonSecurityContext.runSecured(
                     () -> {
-                        log.debug("Trying to commit states streaming mode");
-                        Map<Long, List<CommitMessage>> committablesMap =
-                                aggregatedCommitInfo.stream()
-                                        .flatMap(
-                                                paimonAggregatedCommitInfo ->
-                                                        paimonAggregatedCommitInfo
-                                                                .getCommittablesMap().entrySet()
-                                                                .stream())
-                                        .collect(
-                                                Collectors.toMap(
-                                                        Map.Entry::getKey, Map.Entry::getValue));
-                        if (!committablesMap.isEmpty()) {
-                            tableCommit.filterAndCommit(committablesMap);
+                        if (restore) {
+                            log.info(
+                                    "Trying to restore commit Paimon states for user {} with checkpoints {}",
+                                    commitUser,
+                                    committablesMap.keySet());
+                        } else {
+                            log.debug("Trying to commit states streaming mode");
+                        }
+                        int committed = tableCommit.filterAndCommit(committablesMap);
+                        if (restore) {
+                            log.info(
+                                    "Restore commit Paimon states finished for user {}, newly committed checkpoints: {}/{}",
+                                    commitUser,
+                                    committed,
+                                    committablesMap.size());
                         }
                         return null;
                     });
@@ -92,49 +125,83 @@ public class PaimonAggregatedCommitter
 
     @Override
     public PaimonAggregatedCommitInfo combine(List<PaimonCommitInfo> commitInfos) {
-        String commitUser = commitInfos.get(0).getCommitUser();
+        if (commitInfos == null || commitInfos.isEmpty()) {
+            return new PaimonAggregatedCommitInfo(new HashMap<>(), null);
+        }
+        String commitUser = null;
         Map<Long, List<CommitMessage>> commitTables = new HashMap<>();
-        commitInfos.forEach(
-                commitInfo ->
-                        commitTables
-                                .computeIfAbsent(
-                                        commitInfo.getCheckpointId(),
-                                        id -> new CopyOnWriteArrayList<>())
-                                .addAll(commitInfo.getCommittables()));
+        for (PaimonCommitInfo commitInfo : commitInfos) {
+            if (commitInfo == null) {
+                continue;
+            }
+            if (commitUser == null && commitInfo.getCommitUser() != null) {
+                commitUser = commitInfo.getCommitUser();
+            }
+            if (commitInfo.getCheckpointId() == null || commitInfo.getCommittables() == null) {
+                continue;
+            }
+            commitTables
+                    .computeIfAbsent(
+                            commitInfo.getCheckpointId(), id -> new CopyOnWriteArrayList<>())
+                    .addAll(commitInfo.getCommittables());
+        }
         return new PaimonAggregatedCommitInfo(commitTables, commitUser);
     }
 
     @Override
     public void abort(List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) throws Exception {
+        if (aggregatedCommitInfo == null || aggregatedCommitInfo.isEmpty()) {
+            return;
+        }
         aggregatedCommitInfo.stream()
-                .collect(Collectors.groupingBy(PaimonAggregatedCommitInfo::getCommitUser))
+                .filter(Objects::nonNull)
+                .filter(info -> info.getCommitUser() != null)
+                .collect(
+                        Collectors.groupingBy(
+                                PaimonAggregatedCommitInfo::getCommitUser,
+                                LinkedHashMap::new,
+                                Collectors.toList()))
                 .forEach(this::abort);
     }
 
     private void abort(String commitUser, List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) {
+        Map<Long, List<CommitMessage>> committablesMap = mergeCommittables(aggregatedCommitInfo);
+        if (committablesMap.isEmpty()) {
+            return;
+        }
         try (TableCommitImpl tableCommit = table.newCommit(commitUser)) {
             PaimonSecurityContext.runSecured(
                     () -> {
-                        log.debug("Trying to commit states streaming mode");
-                        Map<Long, List<CommitMessage>> committablesMap =
-                                aggregatedCommitInfo.stream()
-                                        .flatMap(
-                                                paimonAggregatedCommitInfo ->
-                                                        paimonAggregatedCommitInfo
-                                                                .getCommittablesMap().entrySet()
-                                                                .stream())
-                                        .collect(
-                                                Collectors.toMap(
-                                                        Map.Entry::getKey, Map.Entry::getValue));
-                        if (!committablesMap.isEmpty()) {
-                            committablesMap.values().forEach(tableCommit::abort);
-                        }
+                        log.debug("Trying to abort states streaming mode");
+                        committablesMap.values().forEach(tableCommit::abort);
                         return null;
                     });
         } catch (Exception e) {
             throw new PaimonConnectorException(
                     PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED, e);
         }
+    }
+
+    private Map<Long, List<CommitMessage>> mergeCommittables(
+            List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) {
+        Map<Long, List<CommitMessage>> committablesMap = new TreeMap<>();
+        for (PaimonAggregatedCommitInfo info : aggregatedCommitInfo) {
+            if (info == null || info.getCommittablesMap() == null) {
+                continue;
+            }
+            info.getCommittablesMap()
+                    .forEach(
+                            (checkpointId, messages) -> {
+                                if (checkpointId != null
+                                        && messages != null
+                                        && !messages.isEmpty()) {
+                                    committablesMap
+                                            .computeIfAbsent(checkpointId, id -> new ArrayList<>())
+                                            .addAll(messages);
+                                }
+                            });
+        }
+        return committablesMap;
     }
 
     @Override
