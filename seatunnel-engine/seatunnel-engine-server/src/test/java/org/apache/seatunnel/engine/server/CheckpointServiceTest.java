@@ -19,7 +19,9 @@ package org.apache.seatunnel.engine.server;
 
 import org.apache.seatunnel.engine.checkpoint.storage.PipelineState;
 import org.apache.seatunnel.engine.checkpoint.storage.api.CheckpointStorage;
+import org.apache.seatunnel.engine.checkpoint.storage.constants.StorageConstants;
 import org.apache.seatunnel.engine.checkpoint.storage.exception.CheckpointStorageException;
+import org.apache.seatunnel.engine.checkpoint.storage.localfile.LocalFileStorage;
 import org.apache.seatunnel.engine.common.config.server.CheckpointConfig;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointType;
 import org.apache.seatunnel.engine.core.job.JobPipelineCheckpointData;
@@ -29,11 +31,16 @@ import org.apache.seatunnel.engine.server.checkpoint.CompletedCheckpoint;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class CheckpointServiceTest {
 
@@ -79,6 +86,121 @@ class CheckpointServiceTest {
                 checkpointService.getLatestCheckpointData("job-2", RestoreMode.CHECKPOINT);
 
         Assertions.assertTrue(pipelineCheckpoints.isEmpty());
+    }
+
+    @Test
+    void reverseOrderLookupStopsAtLatestMatchingCheckpointPerPipeline(@TempDir Path tempDir)
+            throws Exception {
+        Map<String, String> conf = new HashMap<>();
+        conf.put(StorageConstants.STORAGE_NAME_SPACE, tempDir.toString());
+        AtomicInteger readCount = new AtomicInteger(0);
+        LocalFileStorage countingStorage =
+                new LocalFileStorage(conf) {
+                    @Override
+                    public PipelineState deserializeCheckPointData(byte[] data)
+                            throws java.io.IOException {
+                        readCount.incrementAndGet();
+                        return super.deserializeCheckPointData(data);
+                    }
+                };
+
+        // Pipeline 1: checkpoints 1..10 (numeric 10 > 9!) plus savepoint 11 on top.
+        for (long cpId = 1; cpId <= 10; cpId++) {
+            countingStorage.storeCheckPoint(
+                    toPipelineState(
+                            completedCheckpoint("job-3", 1, cpId, CheckpointType.CHECKPOINT_TYPE)));
+        }
+        countingStorage.storeCheckPoint(
+                toPipelineState(
+                        completedCheckpoint("job-3", 1, 11L, CheckpointType.SAVEPOINT_TYPE)));
+        // Pipeline 2: checkpoints 1..12 (latest is CHECKPOINT_TYPE = 12).
+        for (long cpId = 1; cpId <= 12; cpId++) {
+            countingStorage.storeCheckPoint(
+                    toPipelineState(
+                            completedCheckpoint("job-3", 2, cpId, CheckpointType.CHECKPOINT_TYPE)));
+        }
+
+        CheckpointService checkpointService = new CheckpointService(new CheckpointConfig());
+        setField(checkpointService, "checkpointStorage", countingStorage);
+
+        // Restore CHECKPOINT: pipeline 1 reads cp 11 (savepoint, skip) then cp 10 (hit, stop) = 2;
+        // pipeline 2 reads cp 12 (hit, stop) = 1. Total = 3 reads instead of all 23 files!
+        readCount.set(0);
+        CheckpointService.RestoreCheckpointBundle bundle =
+                checkpointService.getLatestRestoreCheckpointBundle("3", RestoreMode.CHECKPOINT);
+
+        Assertions.assertEquals(3, readCount.get());
+        Assertions.assertEquals(2, bundle.getPipelineCheckpoints().size());
+        Assertions.assertEquals(1, bundle.getPipelineCheckpoints().get(0).getPipelineId());
+        Assertions.assertEquals(10L, bundle.getPipelineCheckpoints().get(0).getCheckpointId());
+        Assertions.assertEquals(2, bundle.getPipelineCheckpoints().get(1).getPipelineId());
+        Assertions.assertEquals(12L, bundle.getPipelineCheckpoints().get(1).getCheckpointId());
+        Assertions.assertEquals(2, bundle.getPipelineStates().size());
+        Assertions.assertEquals(10L, bundle.getPipelineStates().get(1).getCheckpointId());
+        Assertions.assertEquals(12L, bundle.getPipelineStates().get(2).getCheckpointId());
+
+        // Restore SAVEPOINT on pipeline 1 only: cp 11 is savepoint so pipeline 1 stops in 1 read.
+        readCount.set(0);
+        List<PipelineState> p1Savepoint =
+                countingStorage.getLatestCheckpointsByJobIdAndPipelineId(
+                        "3",
+                        "1",
+                        state -> {
+                            try {
+                                CompletedCheckpoint cp =
+                                        new ProtoStuffSerializer()
+                                                .deserialize(
+                                                        state.getStates(),
+                                                        CompletedCheckpoint.class);
+                                return cp.getCheckpointType() == CheckpointType.SAVEPOINT_TYPE;
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+        Assertions.assertEquals(1, readCount.get());
+        Assertions.assertEquals(1, p1Savepoint.size());
+        Assertions.assertEquals(11L, p1Savepoint.get(0).getCheckpointId());
+    }
+
+    @Test
+    void reverseOrderLookupBreaksTiesByCompletedTimestamp(@TempDir Path tempDir) throws Exception {
+        Map<String, String> conf = new HashMap<>();
+        conf.put(StorageConstants.STORAGE_NAME_SPACE, tempDir.toString());
+        LocalFileStorage storage = new LocalFileStorage(conf);
+
+        CompletedCheckpoint older =
+                new CompletedCheckpoint(
+                        4L,
+                        1,
+                        50L,
+                        1000L,
+                        CheckpointType.CHECKPOINT_TYPE,
+                        1000L,
+                        Collections.emptyMap(),
+                        Collections.emptyMap());
+        CompletedCheckpoint newer =
+                new CompletedCheckpoint(
+                        4L,
+                        1,
+                        50L,
+                        2000L,
+                        CheckpointType.CHECKPOINT_TYPE,
+                        2000L,
+                        Collections.emptyMap(),
+                        Collections.emptyMap());
+        storage.storeCheckPoint(toPipelineState(older));
+        Thread.sleep(5L);
+        storage.storeCheckPoint(toPipelineState(newer));
+
+        CheckpointService checkpointService = new CheckpointService(new CheckpointConfig());
+        setField(checkpointService, "checkpointStorage", storage);
+
+        CheckpointService.RestoreCheckpointBundle bundle =
+                checkpointService.getLatestRestoreCheckpointBundle("4", RestoreMode.CHECKPOINT);
+        Assertions.assertEquals(1, bundle.getPipelineCheckpoints().size());
+        Assertions.assertEquals(50L, bundle.getPipelineCheckpoints().get(0).getCheckpointId());
+        Assertions.assertEquals(
+                2000L, bundle.getPipelineCheckpoints().get(0).getCompletedTimestamp());
     }
 
     private static CompletedCheckpoint completedCheckpoint(

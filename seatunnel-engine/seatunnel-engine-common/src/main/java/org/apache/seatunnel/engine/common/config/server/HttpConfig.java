@@ -90,6 +90,19 @@ public class HttpConfig implements Serializable {
     private int logResponseMaxSizeMb =
             ServerConfigOptions.MasterServerConfigOptions.LOG_RESPONSE_MAX_SIZE_MB.defaultValue();
 
+    /** Whether REST /submit-job accepts jobs asynchronously on the master node. */
+    private boolean asyncSubmitEnabled =
+            ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_ENABLED.defaultValue();
+
+    /** Dedicated pool thread count for asynchronous REST /submit-job execution on master. */
+    private int asyncSubmitThreadPoolSize =
+            ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_THREAD_POOL_SIZE
+                    .defaultValue();
+
+    /** Bounded queue capacity for asynchronous REST /submit-job execution on master. */
+    private int asyncSubmitQueueSize =
+            ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_QUEUE_SIZE.defaultValue();
+
     /**
      * Returns {@link #logResponseMaxSizeMb} as a byte count, or -1 when the log endpoints are
      * configured to return content of unlimited size.
@@ -104,5 +117,21 @@ public class HttpConfig implements Serializable {
     public void setPort(int port) {
         checkPositive(port, ServerConfigOptions.MasterServerConfigOptions.HTTP + " must be > 0");
         this.port = port;
+    }
+
+    public void setAsyncSubmitThreadPoolSize(int asyncSubmitThreadPoolSize) {
+        checkPositive(
+                asyncSubmitThreadPoolSize,
+                ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_THREAD_POOL_SIZE.key()
+                        + " must be > 0");
+        this.asyncSubmitThreadPoolSize = asyncSubmitThreadPoolSize;
+    }
+
+    public void setAsyncSubmitQueueSize(int asyncSubmitQueueSize) {
+        checkPositive(
+                asyncSubmitQueueSize,
+                ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_QUEUE_SIZE.key()
+                        + " must be > 0");
+        this.asyncSubmitQueueSize = asyncSubmitQueueSize;
     }
 }

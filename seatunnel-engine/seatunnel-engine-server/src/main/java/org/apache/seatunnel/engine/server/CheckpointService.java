@@ -36,8 +36,12 @@ import lombok.Getter;
 import lombok.SneakyThrows;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -97,13 +101,100 @@ public class CheckpointService {
     }
 
     /**
+     * Holds both the parsed {@link JobPipelineCheckpointData} (for DAG/source restoration) and the
+     * raw {@link PipelineState} per pipelineId (for transient reuse in {@code CheckpointManager}
+     * without a second storage scan).
+     */
+    public static final class RestoreCheckpointBundle {
+        private final List<JobPipelineCheckpointData> pipelineCheckpoints;
+        private final Map<Integer, PipelineState> pipelineStates;
+
+        public RestoreCheckpointBundle(
+                List<JobPipelineCheckpointData> pipelineCheckpoints,
+                Map<Integer, PipelineState> pipelineStates) {
+            this.pipelineCheckpoints = pipelineCheckpoints;
+            this.pipelineStates = pipelineStates;
+        }
+
+        public List<JobPipelineCheckpointData> getPipelineCheckpoints() {
+            return pipelineCheckpoints;
+        }
+
+        public Map<Integer, PipelineState> getPipelineStates() {
+            return pipelineStates;
+        }
+
+        public boolean isEmpty() {
+            return pipelineCheckpoints == null || pipelineCheckpoints.isEmpty();
+        }
+    }
+
+    /**
+     * Loads the latest restore-eligible checkpoint per pipeline using reverse checkpointId order
+     * lookup, returning both the parser DTOs and raw {@link PipelineState}s in a single pass.
+     */
+    @SneakyThrows
+    public RestoreCheckpointBundle getLatestRestoreCheckpointBundle(
+            String jobId, RestoreMode restoreMode) {
+        Map<PipelineState, CompletedCheckpoint> decodedCache = new IdentityHashMap<>();
+        List<PipelineState> matchedStates =
+                checkpointStorage.getLatestCheckpointsByPredicate(
+                        jobId,
+                        state -> {
+                            CompletedCheckpoint checkpoint = deserializeCheckpoint(state);
+                            decodedCache.put(state, checkpoint);
+                            return CheckpointRestoreUtils.matchesRestoreCheckpointType(
+                                    checkpoint.getCheckpointType(), restoreMode);
+                        });
+        if (matchedStates == null || matchedStates.isEmpty()) {
+            return new RestoreCheckpointBundle(Collections.emptyList(), Collections.emptyMap());
+        }
+        Map<Integer, List<PipelineState>> byPipeline = new HashMap<>();
+        for (PipelineState state : matchedStates) {
+            CompletedCheckpoint checkpoint =
+                    decodedCache.computeIfAbsent(state, this::deserializeCheckpoint);
+            if (!CheckpointRestoreUtils.matchesRestoreCheckpointType(
+                    checkpoint.getCheckpointType(), restoreMode)) {
+                continue;
+            }
+            byPipeline
+                    .computeIfAbsent(checkpoint.getPipelineId(), k -> new ArrayList<>())
+                    .add(state);
+        }
+        Comparator<PipelineState> stateComparator =
+                Comparator.comparingLong((PipelineState s) -> decodedCache.get(s).getCheckpointId())
+                        .thenComparingLong(
+                                (PipelineState s) -> decodedCache.get(s).getCompletedTimestamp());
+
+        List<PipelineState> winners =
+                byPipeline.values().stream()
+                        .map(list -> list.stream().max(stateComparator))
+                        .filter(Optional::isPresent)
+                        .map(Optional::get)
+                        .sorted(Comparator.comparingInt(s -> decodedCache.get(s).getPipelineId()))
+                        .collect(Collectors.toList());
+
+        List<CompletedCheckpoint> checkpoints = new ArrayList<>(winners.size());
+        Map<Integer, PipelineState> statesByPipelineId = new LinkedHashMap<>();
+        for (PipelineState winner : winners) {
+            CompletedCheckpoint checkpoint = decodedCache.get(winner);
+            checkpoints.add(checkpoint);
+            statesByPipelineId.put(checkpoint.getPipelineId(), winner);
+        }
+        return new RestoreCheckpointBundle(
+                toJobPipelineCheckpointData(checkpoints),
+                Collections.unmodifiableMap(statesByPipelineId));
+    }
+
+    /**
      * Returns the latest restore-eligible checkpoint for each pipeline of a job.
      *
      * <p>Selection rules:
      *
      * <ul>
+     *   <li>scan per pipeline in descending checkpointId order via {@link
+     *       CheckpointStorage#getLatestCheckpointsByPredicate}
      *   <li>filter checkpoints by {@link CheckpointRestoreUtils#matchesRestoreCheckpointType}
-     *   <li>group by pipeline id
      *   <li>select the latest checkpoint within each pipeline by checkpoint id, then completed
      *       timestamp as tie-breaker
      *   <li>sort the final result by pipeline id
@@ -112,8 +203,18 @@ public class CheckpointService {
     @SneakyThrows
     public List<CompletedCheckpoint> getLatestCheckpointsForRestore(
             String jobId, RestoreMode restoreMode) {
-        return checkpointStorage.getAllCheckpoints(jobId).stream()
-                .map(this::deserializeCheckpoint)
+        Map<PipelineState, CompletedCheckpoint> decodedCache = new IdentityHashMap<>();
+        return checkpointStorage
+                .getLatestCheckpointsByPredicate(
+                        jobId,
+                        state -> {
+                            CompletedCheckpoint checkpoint = deserializeCheckpoint(state);
+                            decodedCache.put(state, checkpoint);
+                            return CheckpointRestoreUtils.matchesRestoreCheckpointType(
+                                    checkpoint.getCheckpointType(), restoreMode);
+                        })
+                .stream()
+                .map(state -> decodedCache.computeIfAbsent(state, this::deserializeCheckpoint))
                 .filter(
                         checkpoint ->
                                 CheckpointRestoreUtils.matchesRestoreCheckpointType(

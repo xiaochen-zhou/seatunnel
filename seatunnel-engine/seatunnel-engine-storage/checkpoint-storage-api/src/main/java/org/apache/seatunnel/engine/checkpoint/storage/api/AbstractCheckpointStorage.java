@@ -29,12 +29,15 @@ import org.apache.seatunnel.engine.serializer.protobuf.ProtoStuffSerializer;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
@@ -42,6 +45,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -186,6 +190,82 @@ public abstract class AbstractCheckpointStorage implements CheckpointStorage {
      */
     public String getCheckpointIdByFileName(String fileName) {
         return getFileNameSegments(fileName)[FILE_NAME_CHECKPOINT_ID_INDEX].split("\\.")[0];
+    }
+
+    protected long parseFileSortTimestamp(String fileName) {
+        try {
+            return Long.parseLong(getFileNameSegments(fileName)[FILE_SORT_ID_INDEX]);
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    @FunctionalInterface
+    protected interface PipelineStateReader {
+        PipelineState read(String fileName) throws CheckpointStorageException;
+    }
+
+    /**
+     * Scans checkpoint file names per pipeline in descending numeric checkpointId order (breaking
+     * ties by descending write timestamp) and stops reading a pipeline once the highest matching
+     * checkpointId is found. All files sharing that highest matching checkpointId are evaluated so
+     * callers retain exact completedTimestamp tie-breaking semantics.
+     */
+    protected List<PipelineState> findLatestCheckpointsByPredicate(
+            Collection<String> fileNames,
+            String targetPipelineId,
+            Predicate<PipelineState> matcher,
+            PipelineStateReader reader) {
+        if (fileNames == null || fileNames.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Map<String, List<String>> filesByPipeline = new HashMap<>();
+        for (String fileName : fileNames) {
+            try {
+                String pipelineId = getPipelineIdByFileName(fileName);
+                if (targetPipelineId != null && !targetPipelineId.equals(pipelineId)) {
+                    continue;
+                }
+                filesByPipeline.computeIfAbsent(pipelineId, k -> new ArrayList<>()).add(fileName);
+            } catch (Exception e) {
+                log.warn("Skip unrecognized checkpoint file name: {}", fileName, e);
+            }
+        }
+        List<PipelineState> matchedStates = new ArrayList<>();
+        for (List<String> pipelineFiles : filesByPipeline.values()) {
+            TreeMap<Long, List<String>> filesByCheckpointIdDesc =
+                    new TreeMap<>(Comparator.reverseOrder());
+            for (String fileName : pipelineFiles) {
+                try {
+                    long checkpointId = Long.parseLong(getCheckpointIdByFileName(fileName));
+                    filesByCheckpointIdDesc
+                            .computeIfAbsent(checkpointId, k -> new ArrayList<>())
+                            .add(fileName);
+                } catch (Exception e) {
+                    log.warn("Skip checkpoint file with invalid checkpointId: {}", fileName, e);
+                }
+            }
+            for (List<String> sameCheckpointIdFiles : filesByCheckpointIdDesc.values()) {
+                sameCheckpointIdFiles.sort(
+                        Comparator.comparingLong(this::parseFileSortTimestamp).reversed());
+                List<PipelineState> matchedAtId = new ArrayList<>();
+                for (String fileName : sameCheckpointIdFiles) {
+                    try {
+                        PipelineState state = reader.read(fileName);
+                        if (state != null && matcher.test(state)) {
+                            matchedAtId.add(state);
+                        }
+                    } catch (CheckpointStorageException e) {
+                        log.error("Failed to read checkpoint data from file: " + fileName, e);
+                    }
+                }
+                if (!matchedAtId.isEmpty()) {
+                    matchedStates.addAll(matchedAtId);
+                    break;
+                }
+            }
+        }
+        return matchedStates;
     }
 
     @Override

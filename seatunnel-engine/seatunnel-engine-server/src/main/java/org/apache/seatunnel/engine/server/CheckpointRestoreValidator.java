@@ -32,16 +32,28 @@ final class CheckpointRestoreValidator {
             JobImmutableInformation jobImmutableInformation,
             long destinationJobId,
             LongFunction<JobStatus> activeSourceJobStatusResolver) {
-        if (jobImmutableInformation == null
-                || jobImmutableInformation.getRestoreMode() != RestoreMode.CHECKPOINT) {
+        if (jobImmutableInformation == null) {
+            return;
+        }
+        validate(
+                jobImmutableInformation.getRestoreMode(),
+                jobImmutableInformation.getRestoreSourceJobId(),
+                destinationJobId,
+                activeSourceJobStatusResolver);
+    }
+
+    static void validate(
+            RestoreMode restoreMode,
+            Long restoreSourceJobId,
+            long destinationJobId,
+            LongFunction<JobStatus> activeSourceJobStatusResolver) {
+        if (restoreMode != RestoreMode.CHECKPOINT) {
             return;
         }
 
-        Long restoreSourceJobId = jobImmutableInformation.getRestoreSourceJobId();
         if (restoreSourceJobId == null) {
             throw new JobException(
-                    "restoreSourceJobId is required when restoreMode="
-                            + jobImmutableInformation.getRestoreMode());
+                    "restoreSourceJobId is required when restoreMode=" + restoreMode);
         }
         if (restoreSourceJobId == destinationJobId) {
             throw new JobException(

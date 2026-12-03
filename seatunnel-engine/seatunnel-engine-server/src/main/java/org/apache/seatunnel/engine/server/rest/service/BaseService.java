@@ -29,8 +29,10 @@ import org.apache.seatunnel.api.common.metrics.MetricTags;
 import org.apache.seatunnel.api.configuration.ReadonlyConfig;
 import org.apache.seatunnel.api.options.EnvCommonOptions;
 import org.apache.seatunnel.api.table.catalog.TablePath;
+import org.apache.seatunnel.common.config.TypesafeConfigUtils;
 import org.apache.seatunnel.common.constants.PluginType;
 import org.apache.seatunnel.common.utils.DateTimeUtils;
+import org.apache.seatunnel.engine.checkpoint.storage.PipelineState;
 import org.apache.seatunnel.engine.common.Constant;
 import org.apache.seatunnel.engine.common.config.JobConfig;
 import org.apache.seatunnel.engine.common.job.JobStatus;
@@ -41,8 +43,10 @@ import org.apache.seatunnel.engine.core.job.ExecutionAddress;
 import org.apache.seatunnel.engine.core.job.JobDAGInfo;
 import org.apache.seatunnel.engine.core.job.JobImmutableInformation;
 import org.apache.seatunnel.engine.core.job.JobInfo;
+import org.apache.seatunnel.engine.core.job.JobPipelineCheckpointData;
 import org.apache.seatunnel.engine.core.job.RestoreMode;
 import org.apache.seatunnel.engine.core.job.VertexInfo;
+import org.apache.seatunnel.engine.server.CheckpointService;
 import org.apache.seatunnel.engine.server.CoordinatorService;
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.dag.DAGUtils;
@@ -80,6 +84,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1345,6 +1350,16 @@ public abstract class BaseService {
                         "restoreSourceJobId is required when restoreMode=" + restoreMode);
             }
         }
+        if (shouldUseAsyncMasterSubmit(seaTunnelServer, requestParams)) {
+            return submitJobAsyncOnMaster(
+                    config,
+                    jobConfig,
+                    seaTunnelServer,
+                    node,
+                    restoreMode,
+                    restoreSourceJobId,
+                    finalJobId);
+        }
         RestJobExecutionEnvironment restJobExecutionEnvironment =
                 new RestJobExecutionEnvironment(
                         seaTunnelServer,
@@ -1372,6 +1387,106 @@ public abstract class BaseService {
 
         return new JsonObject()
                 .add(RestConstant.JOB_ID, String.valueOf(jobId))
+                .add(RestConstant.JOB_NAME, jobConfig.getName());
+    }
+
+    private boolean shouldUseAsyncMasterSubmit(
+            SeaTunnelServer seaTunnelServer, Map<String, String> requestParams) {
+        if (seaTunnelServer == null || !seaTunnelServer.isMasterNode()) {
+            return false;
+        }
+        if (requestParams != null && Boolean.parseBoolean(requestParams.get("sync"))) {
+            return false;
+        }
+        return seaTunnelServer.getSeaTunnelConfig() != null
+                && seaTunnelServer.getSeaTunnelConfig().getEngineConfig() != null
+                && seaTunnelServer.getSeaTunnelConfig().getEngineConfig().getHttpConfig() != null
+                && seaTunnelServer
+                        .getSeaTunnelConfig()
+                        .getEngineConfig()
+                        .getHttpConfig()
+                        .isAsyncSubmitEnabled();
+    }
+
+    private JsonObject submitJobAsyncOnMaster(
+            Config config,
+            JobConfig jobConfig,
+            SeaTunnelServer seaTunnelServer,
+            Node node,
+            RestoreMode restoreMode,
+            Long restoreSourceJobId,
+            Long requestedJobId) {
+        long resolvedJobId;
+        if (restoreMode == RestoreMode.SAVEPOINT) {
+            resolvedJobId = restoreSourceJobId;
+        } else if (requestedJobId != null) {
+            resolvedJobId = requestedJobId;
+        } else {
+            resolvedJobId =
+                    node.getNodeEngine()
+                            .getHazelcastInstance()
+                            .getFlakeIdGenerator(Constant.SEATUNNEL_ID_GENERATOR_NAME)
+                            .newId();
+        }
+
+        List<JobPipelineCheckpointData> preloadedCheckpoints = null;
+        Map<Integer, PipelineState> preloadedRestoreStates = null;
+        if (restoreMode.isRestore()) {
+            CheckpointService checkpointService = seaTunnelServer.getCheckpointService();
+            if (checkpointService == null) {
+                throw new IllegalStateException("CheckpointService is not initialized on master");
+            }
+            CheckpointService.RestoreCheckpointBundle bundle =
+                    checkpointService.getLatestRestoreCheckpointBundle(
+                            String.valueOf(restoreSourceJobId), restoreMode);
+            if (bundle == null || bundle.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "No checkpoint found for jobId="
+                                + resolvedJobId
+                                + ", restoreMode="
+                                + restoreMode
+                                + ", restoreSourceJobId="
+                                + restoreSourceJobId);
+            }
+            List<? extends Config> sourceConfigs =
+                    TypesafeConfigUtils.getConfigList(config, "source", Collections.emptyList());
+            if (!sourceConfigs.isEmpty()
+                    && sourceConfigs.size() != bundle.getPipelineCheckpoints().size()) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "The number of source configurations (%d) and pipeline checkpoints (%d) must be equal for jobId=%d, restoreSourceJobId=%d",
+                                sourceConfigs.size(),
+                                bundle.getPipelineCheckpoints().size(),
+                                resolvedJobId,
+                                restoreSourceJobId));
+            }
+            preloadedCheckpoints = bundle.getPipelineCheckpoints();
+            preloadedRestoreStates = bundle.getPipelineStates();
+        }
+
+        final List<JobPipelineCheckpointData> checkpointsForBuild = preloadedCheckpoints;
+        seaTunnelServer
+                .getCoordinatorService()
+                .submitRestJobAsync(
+                        resolvedJobId,
+                        jobConfig.getName(),
+                        restoreMode,
+                        restoreSourceJobId,
+                        preloadedRestoreStates,
+                        () ->
+                                new RestJobExecutionEnvironment(
+                                                seaTunnelServer,
+                                                jobConfig,
+                                                config,
+                                                node,
+                                                restoreMode,
+                                                restoreSourceJobId,
+                                                resolvedJobId,
+                                                checkpointsForBuild)
+                                        .build());
+
+        return new JsonObject()
+                .add(RestConstant.JOB_ID, String.valueOf(resolvedJobId))
                 .add(RestConstant.JOB_NAME, jobConfig.getName());
     }
 

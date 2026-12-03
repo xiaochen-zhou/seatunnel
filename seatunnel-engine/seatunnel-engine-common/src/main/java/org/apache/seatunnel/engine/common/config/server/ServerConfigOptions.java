@@ -451,6 +451,27 @@ public class ServerConfigOptions {
                         .withDescription(
                                 "The maximum size in MB of a log file returned by the log endpoints. Larger files are truncated to their last log-response-max-size-mb of content. A value <= 0 means unlimited.");
 
+        public static final Option<Boolean> ASYNC_SUBMIT_ENABLED =
+                Options.key("async-submit-enabled")
+                        .booleanType()
+                        .defaultValue(true)
+                        .withDescription(
+                                "Whether REST /submit-job on the master node accepts jobs asynchronously (returning HTTP 200 with INITIALIZING status while executing heavy DAG build and JobMaster initialization on a dedicated bounded pool).");
+
+        public static final Option<Integer> ASYNC_SUBMIT_THREAD_POOL_SIZE =
+                Options.key("async-submit-thread-pool-size")
+                        .intType()
+                        .defaultValue(12)
+                        .withDescription(
+                                "The number of worker threads in the dedicated master pool for asynchronous REST job submission build and initialization.");
+
+        public static final Option<Integer> ASYNC_SUBMIT_QUEUE_SIZE =
+                Options.key("async-submit-queue-size")
+                        .intType()
+                        .defaultValue(1024)
+                        .withDescription(
+                                "The bounded queue capacity of the dedicated master pool for asynchronous REST job submission. Requests exceeding this capacity are rejected with HTTP 503.");
+
         public static final Option<HttpConfig> HTTP =
                 Options.key("http")
                         .type(new TypeReference<HttpConfig>() {})

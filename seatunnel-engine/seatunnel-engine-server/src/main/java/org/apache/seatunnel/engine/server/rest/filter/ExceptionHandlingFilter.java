@@ -33,6 +33,7 @@ import javax.servlet.ServletResponse;
 import javax.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
+import java.util.concurrent.RejectedExecutionException;
 
 @Slf4j
 public class ExceptionHandlingFilter implements Filter {
@@ -51,6 +52,9 @@ public class ExceptionHandlingFilter implements Filter {
             chain.doFilter(request, response);
         } catch (IllegalArgumentException e) {
             handleException(HttpServletResponse.SC_BAD_REQUEST, (HttpServletResponse) response, e);
+        } catch (RejectedExecutionException e) {
+            handleException(
+                    HttpServletResponse.SC_SERVICE_UNAVAILABLE, (HttpServletResponse) response, e);
         } catch (Exception e) {
             handleException(
                     HttpServletResponse.SC_INTERNAL_SERVER_ERROR,

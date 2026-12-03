@@ -712,6 +712,28 @@ public class YamlSeaTunnelDomConfigProcessor extends AbstractDomConfigProcessor 
                                         .LOG_RESPONSE_MAX_SIZE_MB
                                         .key(),
                                 getTextContent(node)));
+            } else if (ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_ENABLED
+                    .key()
+                    .equals(name)) {
+                httpConfig.setAsyncSubmitEnabled(getBooleanValue(getTextContent(node)));
+            } else if (ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_THREAD_POOL_SIZE
+                    .key()
+                    .equals(name)) {
+                httpConfig.setAsyncSubmitThreadPoolSize(
+                        getIntegerValue(
+                                ServerConfigOptions.MasterServerConfigOptions
+                                        .ASYNC_SUBMIT_THREAD_POOL_SIZE
+                                        .key(),
+                                getTextContent(node)));
+            } else if (ServerConfigOptions.MasterServerConfigOptions.ASYNC_SUBMIT_QUEUE_SIZE
+                    .key()
+                    .equals(name)) {
+                httpConfig.setAsyncSubmitQueueSize(
+                        getIntegerValue(
+                                ServerConfigOptions.MasterServerConfigOptions
+                                        .ASYNC_SUBMIT_QUEUE_SIZE
+                                        .key(),
+                                getTextContent(node)));
             } else {
                 LOGGER.warning("Unrecognized element: " + name);
             }

@@ -218,6 +218,13 @@ public class JobMaster {
 
     private String errorMessage;
 
+    /**
+     * Transient restore states preloaded during REST submission on master, consumed once in {@link
+     * #initCheckPointManager(boolean)} when {@code restart == false} and cleared immediately to
+     * avoid retaining serialized checkpoint bytes in heap.
+     */
+    private volatile Map<Integer, PipelineState> preloadedRestoreStates;
+
     public JobMaster(
             @NonNull Long jobId,
             @NonNull Data jobImmutableInformationData,
@@ -231,6 +238,36 @@ public class JobMaster {
             @NonNull IMap<Long, JobInfo> runningJobInfoIMap,
             EngineConfig engineConfig,
             SeaTunnelServer seaTunnelServer) {
+        this(
+                jobId,
+                jobImmutableInformationData,
+                nodeEngine,
+                executorService,
+                resourceManager,
+                jobHistoryService,
+                runningJobStateIMap,
+                runningJobStateTimestampsIMap,
+                ownedSlotProfilesIMap,
+                runningJobInfoIMap,
+                engineConfig,
+                seaTunnelServer,
+                null);
+    }
+
+    public JobMaster(
+            @NonNull Long jobId,
+            @NonNull Data jobImmutableInformationData,
+            @NonNull NodeEngine nodeEngine,
+            @NonNull ExecutorService executorService,
+            @NonNull ResourceManager resourceManager,
+            @NonNull JobHistoryService jobHistoryService,
+            @NonNull IMap runningJobStateIMap,
+            @NonNull IMap runningJobStateTimestampsIMap,
+            @NonNull IMap ownedSlotProfilesIMap,
+            @NonNull IMap<Long, JobInfo> runningJobInfoIMap,
+            EngineConfig engineConfig,
+            SeaTunnelServer seaTunnelServer,
+            Map<Integer, PipelineState> preloadedRestoreStates) {
         this.jobId = jobId;
         this.jobImmutableInformationData = jobImmutableInformationData;
         this.nodeEngine = nodeEngine;
@@ -247,6 +284,7 @@ public class JobMaster {
         this.runningJobInfoIMap = runningJobInfoIMap;
         this.engineConfig = engineConfig;
         this.seaTunnelServer = seaTunnelServer;
+        this.preloadedRestoreStates = preloadedRestoreStates;
         this.releasedSlotWhenTaskGroupFinished = new ConcurrentHashMap<>();
     }
 
@@ -343,6 +381,8 @@ public class JobMaster {
             this.initCheckPointManager(restart);
         } catch (Exception e) {
             initException = e;
+        } finally {
+            this.preloadedRestoreStates = null;
         }
         this.initStateFuture();
         if (initException != null) {
@@ -355,6 +395,8 @@ public class JobMaster {
 
     public void initCheckPointManager(boolean restart) {
         CheckpointStorage checkpointStorage = resolveCheckpointStorageOrFallback(restart);
+        Map<Integer, PipelineState> restoreStates = restart ? null : this.preloadedRestoreStates;
+        this.preloadedRestoreStates = null;
         this.checkpointManager =
                 new CheckpointManager(
                         jobImmutableInformation.getJobId(),
@@ -370,7 +412,8 @@ public class JobMaster {
                         executorService,
                         runningJobStateIMap,
                         seaTunnelServer.getEngineContext(),
-                        seaTunnelServer.getCheckpointMonitorService());
+                        seaTunnelServer.getCheckpointMonitorService(),
+                        restoreStates);
     }
 
     private CheckpointStorage resolveCheckpointStorageOrFallback(boolean restart) {

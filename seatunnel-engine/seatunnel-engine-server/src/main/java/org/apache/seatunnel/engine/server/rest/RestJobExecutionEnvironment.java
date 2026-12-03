@@ -60,6 +60,8 @@ public class RestJobExecutionEnvironment extends AbstractJobEnvironment {
 
     private final Long restoreSourceJobId;
 
+    private final List<JobPipelineCheckpointData> preloadedPipelineCheckpoints;
+
     public RestJobExecutionEnvironment(
             SeaTunnelServer seaTunnelServer,
             JobConfig jobConfig,
@@ -102,12 +104,33 @@ public class RestJobExecutionEnvironment extends AbstractJobEnvironment {
             RestoreMode restoreMode,
             Long restoreSourceJobId,
             Long jobId) {
+        this(
+                seaTunnelServer,
+                jobConfig,
+                seaTunnelJobConfig,
+                node,
+                restoreMode,
+                restoreSourceJobId,
+                jobId,
+                null);
+    }
+
+    public RestJobExecutionEnvironment(
+            SeaTunnelServer seaTunnelServer,
+            JobConfig jobConfig,
+            Config seaTunnelJobConfig,
+            Node node,
+            RestoreMode restoreMode,
+            Long restoreSourceJobId,
+            Long jobId,
+            List<JobPipelineCheckpointData> preloadedPipelineCheckpoints) {
         super(jobConfig, restoreMode);
         this.seaTunnelServer = seaTunnelServer;
         this.seaTunnelJobConfig = seaTunnelJobConfig;
         this.nodeEngine = node.getNodeEngine();
         this.restoreMode = restoreMode == null ? RestoreMode.NONE : restoreMode;
         this.restoreSourceJobId = restoreSourceJobId;
+        this.preloadedPipelineCheckpoints = preloadedPipelineCheckpoints;
         Long finalJobId = jobId;
         if (this.restoreMode == RestoreMode.SAVEPOINT) {
             finalJobId = restoreSourceJobId;
@@ -146,9 +169,14 @@ public class RestJobExecutionEnvironment extends AbstractJobEnvironment {
     protected MultipleTableJobConfigParser getJobConfigParser() {
         List<JobPipelineCheckpointData> pipelineCheckpoints = Collections.emptyList();
         if (restoreMode.isRestore()) {
-            LOGGER.info(
-                    String.format("Start with %s, get checkpoint state from server", restoreMode));
-            pipelineCheckpoints = loadPipelineCheckpointsFromMasterNode();
+            if (preloadedPipelineCheckpoints != null && !preloadedPipelineCheckpoints.isEmpty()) {
+                pipelineCheckpoints = preloadedPipelineCheckpoints;
+            } else {
+                LOGGER.info(
+                        String.format(
+                                "Start with %s, get checkpoint state from server", restoreMode));
+                pipelineCheckpoints = loadPipelineCheckpointsFromMasterNode();
+            }
             if (pipelineCheckpoints == null || pipelineCheckpoints.isEmpty()) {
                 throw new IllegalArgumentException(
                         "No checkpoint found for jobId="

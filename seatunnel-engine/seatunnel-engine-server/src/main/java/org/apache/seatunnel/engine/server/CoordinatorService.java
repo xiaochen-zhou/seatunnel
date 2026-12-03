@@ -31,10 +31,12 @@ import org.apache.seatunnel.common.utils.ExceptionUtils;
 import org.apache.seatunnel.common.utils.RetryUtils;
 import org.apache.seatunnel.common.utils.SeaTunnelException;
 import org.apache.seatunnel.common.utils.StringFormatUtils;
+import org.apache.seatunnel.engine.checkpoint.storage.PipelineState;
 import org.apache.seatunnel.engine.common.Constant;
 import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.config.JobConfig;
 import org.apache.seatunnel.engine.common.config.server.ConnectorJarStorageConfig;
+import org.apache.seatunnel.engine.common.config.server.HttpConfig;
 import org.apache.seatunnel.engine.common.config.server.ScheduleStrategy;
 import org.apache.seatunnel.engine.common.exception.JobException;
 import org.apache.seatunnel.engine.common.exception.JobNotFoundException;
@@ -53,6 +55,7 @@ import org.apache.seatunnel.engine.core.job.JobDAGInfo;
 import org.apache.seatunnel.engine.core.job.JobImmutableInformation;
 import org.apache.seatunnel.engine.core.job.JobInfo;
 import org.apache.seatunnel.engine.core.job.PipelineStatus;
+import org.apache.seatunnel.engine.core.job.RestoreMode;
 import org.apache.seatunnel.engine.server.common.SeaTunnelEngineContext;
 import org.apache.seatunnel.engine.server.common.statestore.metrics.MetricsSnapshotStateStore;
 import org.apache.seatunnel.engine.server.dag.DAGUtils;
@@ -116,6 +119,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -124,6 +129,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.apache.seatunnel.api.options.EnvCommonOptions.CHECKPOINT_INTERVAL;
@@ -183,6 +189,49 @@ public class CoordinatorService {
      * value: job master;
      */
     private final Map<Long, JobMaster> runningJobMasterMap = new ConcurrentHashMap<>();
+
+    /**
+     * Tracks REST jobs accepted asynchronously on the active master that are still executing DAG
+     * build or {@link JobMaster#init(long, boolean)}. Kept strictly in master local memory (never
+     * written into {@code runningJobInfoIMap} as partial entries) so master failover recovery is
+     * unaffected and REST status/summary endpoints can immediately expose {@link
+     * JobStatus#INITIALIZING}.
+     */
+    private final ConcurrentHashMap<Long, InitializingJobContext> initializingJobs =
+            new ConcurrentHashMap<>();
+
+    private volatile ExecutorService jobSubmitExecutor;
+
+    public static final class InitializingJobContext {
+        private final long jobId;
+        private final String jobName;
+        private final long createTime;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicBoolean terminalRecorded = new AtomicBoolean(false);
+        private volatile Future<?> future;
+
+        public InitializingJobContext(long jobId, String jobName, long createTime) {
+            this.jobId = jobId;
+            this.jobName = jobName;
+            this.createTime = createTime;
+        }
+
+        public long getJobId() {
+            return jobId;
+        }
+
+        public String getJobName() {
+            return jobName;
+        }
+
+        public long getCreateTime() {
+            return createTime;
+        }
+
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+    }
 
     private final PeekBlockingQueue<PendingJobInfo> pendingJobQueue =
             new PeekBlockingQueue<>(PendingJobInfo::getJobId);
@@ -273,6 +322,7 @@ public class CoordinatorService {
         this.resourceManagerFactory = resourceManagerFactory;
         this.logger = nodeEngine.getLogger(getClass());
         this.executorService = createCoordinatorExecutor();
+        this.jobSubmitExecutor = createJobSubmitExecutor();
 
         int metricsFetchThreads =
                 Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
@@ -313,6 +363,28 @@ public class CoordinatorService {
                         .setNameFormat("seatunnel-coordinator-service-%d")
                         .build(),
                 new ThreadPoolStatus.RejectionCountingHandler());
+    }
+
+    private ExecutorService createJobSubmitExecutor() {
+        HttpConfig httpConfig = engineConfig == null ? null : engineConfig.getHttpConfig();
+        int poolSize =
+                httpConfig == null ? 12 : Math.max(1, httpConfig.getAsyncSubmitThreadPoolSize());
+        int queueSize =
+                httpConfig == null ? 1024 : Math.max(1, httpConfig.getAsyncSubmitQueueSize());
+        ThreadPoolExecutor pool =
+                new ThreadPoolExecutor(
+                        poolSize,
+                        poolSize,
+                        60L,
+                        TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(queueSize),
+                        new ThreadFactoryBuilder()
+                                .setNameFormat("seatunnel-rest-submit-%d")
+                                .setDaemon(true)
+                                .build(),
+                        new ThreadPoolExecutor.AbortPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     /**
@@ -1267,6 +1339,11 @@ public class CoordinatorService {
                 if (this.executorService.isShutdown() || this.executorService.isTerminated()) {
                     this.executorService = createCoordinatorExecutor();
                 }
+                if (this.jobSubmitExecutor == null
+                        || this.jobSubmitExecutor.isShutdown()
+                        || this.jobSubmitExecutor.isTerminated()) {
+                    this.jobSubmitExecutor = createJobSubmitExecutor();
+                }
                 initCoordinatorService();
                 pendingJobScheduleEpoch.incrementAndGet();
                 isActive = true;
@@ -1305,6 +1382,22 @@ public class CoordinatorService {
             return;
         }
         pendingJobScheduleEpoch.incrementAndGet();
+        // Cooperatively cancel any asynchronously accepted REST jobs still building/queued without
+        // interrupting running build threads (which could poison static classloaders / Hadoop FS).
+        List<InitializingJobContext> staleInitializingJobs =
+                new ArrayList<>(initializingJobs.values());
+        initializingJobs.clear();
+        for (InitializingJobContext ctx : staleInitializingJobs) {
+            ctx.cancelled.set(true);
+            Future<?> future = ctx.future;
+            if (future != null) {
+                future.cancel(false);
+            }
+        }
+        ExecutorService submitPool = this.jobSubmitExecutor;
+        if (submitPool != null) {
+            submitPool.shutdown();
+        }
         schedulingJobMasters.forEach(JobMaster::interrupt);
         schedulingJobMasters.clear();
         schedulingPendingJobIds.clear();
@@ -1397,6 +1490,314 @@ public class CoordinatorService {
     }
 
     /** call by client to submit job */
+    public InitializingJobContext getInitializingJob(long jobId) {
+        return initializingJobs.get(jobId);
+    }
+
+    public Collection<InitializingJobContext> getInitializingJobs() {
+        return new ArrayList<>(initializingJobs.values());
+    }
+
+    /**
+     * Accepts a REST job submission asynchronously on the active master node: runs lightweight
+     * conflict and restore-source validations synchronously, registers {@link
+     * JobStatus#INITIALIZING} in master memory so status/summary/cancel endpoints see the job
+     * immediately, and offloads heavy DAG build + {@link JobMaster#init(long, boolean)} onto the
+     * dedicated bounded {@code jobSubmitExecutor}.
+     */
+    public void submitRestJobAsync(
+            long jobId,
+            String jobName,
+            RestoreMode restoreMode,
+            Long restoreSourceJobId,
+            Map<Integer, PipelineState> preloadedRestoreStates,
+            Supplier<JobImmutableInformation> jobInfoBuilder) {
+        if (!isActive) {
+            throw new IllegalStateException("Master coordinator service is not active");
+        }
+        // Idempotent guard matching submitJob(): avoid duplicate submission of an active jobId.
+        if (getJobMaster(jobId) != null || initializingJobs.containsKey(jobId)) {
+            logger.warning(
+                    String.format(
+                            "The job %s is currently running or initializing; no need to submit again.",
+                            jobId));
+            return;
+        }
+        boolean isStartWithSavePoint = restoreMode == RestoreMode.SAVEPOINT;
+        CheckpointRestoreValidator.validate(
+                restoreMode, restoreSourceJobId, jobId, this::resolveSourceJobStatusForRestore);
+        if (!isStartWithSavePoint) {
+            JobCleanupRecord pendingCleanupRecord =
+                    pendingJobCleanupIMap != null ? pendingJobCleanupIMap.get(jobId) : null;
+            if (pendingCleanupRecord != null
+                    && isCleanupOwnedByCurrentJob(jobId, pendingCleanupRecord)) {
+                throw new JobException(
+                        String.format(
+                                "The job id %s is waiting for terminal state cleanup, please retry later.",
+                                jobId));
+            }
+            if (getJobHistoryService() != null
+                    && getJobHistoryService().getJobMetrics(jobId) != JobMetrics.empty()) {
+                throw new JobException(
+                        String.format(
+                                "The job id %s has already been submitted and is not starting with a savepoint.",
+                                jobId));
+            }
+        }
+
+        long createTime = System.currentTimeMillis();
+        InitializingJobContext ctx = new InitializingJobContext(jobId, jobName, createTime);
+        if (initializingJobs.putIfAbsent(jobId, ctx) != null) {
+            logger.warning(
+                    String.format(
+                            "The job %s is currently initializing; no need to submit again.",
+                            jobId));
+            return;
+        }
+
+        ExecutorService submitPool = this.jobSubmitExecutor;
+        if (submitPool == null || submitPool.isShutdown()) {
+            initializingJobs.remove(jobId, ctx);
+            throw new RejectedExecutionException(
+                    "Master REST job submit executor is not available");
+        }
+
+        try {
+            MDCExecutorService tracedSubmitPool = MDCTracer.tracing(jobId, submitPool);
+            Future<?> future =
+                    tracedSubmitPool.submit(
+                            () ->
+                                    runAsyncRestJobInitialization(
+                                            ctx,
+                                            isStartWithSavePoint,
+                                            preloadedRestoreStates,
+                                            jobInfoBuilder));
+            ctx.future = future;
+            if (ctx.isCancelled() && future.cancel(false)) {
+                if (initializingJobs.remove(jobId, ctx)) {
+                    recordTerminalInitializingJobState(ctx, JobStatus.CANCELED, null);
+                }
+            }
+        } catch (RejectedExecutionException e) {
+            initializingJobs.remove(jobId, ctx);
+            throw e;
+        } catch (Throwable e) {
+            initializingJobs.remove(jobId, ctx);
+            throw e;
+        }
+    }
+
+    private void runAsyncRestJobInitialization(
+            InitializingJobContext ctx,
+            boolean isStartWithSavePoint,
+            Map<Integer, PipelineState> preloadedRestoreStates,
+            Supplier<JobImmutableInformation> jobInfoBuilder) {
+        long jobId = ctx.getJobId();
+        ClassLoader originalTccl = Thread.currentThread().getContextClassLoader();
+        JobMaster jobMaster = null;
+        JobInfo submittedJobInfo = null;
+        try {
+            if (!isActive || ctx.isCancelled()) {
+                if (ctx.isCancelled() && isActive) {
+                    recordTerminalInitializingJobState(ctx, JobStatus.CANCELED, null);
+                }
+                return;
+            }
+            JobImmutableInformation jobImmutableInformation = jobInfoBuilder.get();
+            if (!isActive || ctx.isCancelled()) {
+                if (ctx.isCancelled() && isActive) {
+                    recordTerminalInitializingJobState(ctx, JobStatus.CANCELED, null);
+                }
+                return;
+            }
+            Data jobImmutableData =
+                    nodeEngine.getSerializationService().toData(jobImmutableInformation);
+
+            validateCheckpointRestoreSourceJobIsTerminal(jobImmutableInformation, jobId);
+            if (isStartWithSavePoint) {
+                cleanupPendingPipelineCleanupForRestore(jobId);
+            }
+            JobCleanupRecord pendingCleanupRecord =
+                    pendingJobCleanupIMap != null ? pendingJobCleanupIMap.get(jobId) : null;
+            if (pendingCleanupRecord != null
+                    && isCleanupOwnedByCurrentJob(jobId, pendingCleanupRecord)) {
+                if (isStartWithSavePoint) {
+                    cleanupPendingJobStateForRestore(jobId, pendingCleanupRecord);
+                } else {
+                    throw new JobException(
+                            String.format(
+                                    "The job id %s is waiting for terminal state cleanup, please retry later.",
+                                    jobId));
+                }
+            }
+            if (!isStartWithSavePoint
+                    && getJobHistoryService().getJobMetrics(jobId) != JobMetrics.empty()) {
+                throw new JobException(
+                        String.format(
+                                "The job id %s has already been submitted and is not starting with a savepoint.",
+                                jobId));
+            }
+
+            MDCExecutorService mdcExecutorService = MDCTracer.tracing(jobId, executorService);
+            jobMaster =
+                    new JobMaster(
+                            jobId,
+                            jobImmutableData,
+                            this.nodeEngine,
+                            mdcExecutorService,
+                            getResourceManager(),
+                            getJobHistoryService(),
+                            runningJobStateIMap,
+                            runningJobStateTimestampsIMap,
+                            ownedSlotProfilesIMap,
+                            runningJobInfoIMap,
+                            engineConfig,
+                            seaTunnelServer,
+                            preloadedRestoreStates);
+
+            if (!isActive || ctx.isCancelled()) {
+                if (ctx.isCancelled() && isActive) {
+                    recordTerminalInitializingJobState(ctx, JobStatus.CANCELED, null);
+                }
+                return;
+            }
+
+            long initializationTimestamp = System.currentTimeMillis();
+            submittedJobInfo = new JobInfo(initializationTimestamp, jobImmutableData);
+            runningJobInfoIMap.put(jobId, submittedJobInfo);
+            jobMaster.init(initializationTimestamp, false);
+
+            if (!isActive || ctx.isCancelled()) {
+                runningJobInfoIMap.remove(jobId, submittedJobInfo);
+                runningJobMasterMap.remove(jobId);
+                pendingJobQueue.removeById(jobId);
+                cleanupFailedInitState(jobId, jobMaster);
+                if (ctx.isCancelled() && isActive) {
+                    recordTerminalInitializingJobState(ctx, JobStatus.CANCELED, null);
+                }
+                return;
+            }
+
+            PendingJobInfo pendingJobInfo =
+                    new PendingJobInfo(PendingSourceState.SUBMIT, jobMaster);
+            pendingJobQueue.put(pendingJobInfo);
+            jobMaster.getPhysicalPlan().updateJobState(JobStatus.PENDING);
+            logger.info(
+                    String.format(
+                            "The async submit job entered the pending queue, jobId: %s, jobName: %s",
+                            jobId, jobMaster.getJobImmutableInformation().getJobName()));
+        } catch (Throwable e) {
+            String errorMsg = ExceptionUtils.getMessage(e);
+            logger.severe(
+                    String.format(
+                            "Async submit job %s (%s) failed: %s",
+                            jobId, ctx.getJobName(), errorMsg),
+                    e);
+            if (submittedJobInfo != null && runningJobInfoIMap != null) {
+                try {
+                    runningJobInfoIMap.remove(jobId, submittedJobInfo);
+                } catch (Throwable ignored) {
+                    // Best-effort rollback
+                }
+            }
+            runningJobMasterMap.remove(jobId);
+            pendingJobQueue.removeById(jobId);
+            cleanupFailedInitState(jobId, jobMaster);
+            if (isActive) {
+                JobStatus terminalStatus =
+                        ctx.isCancelled() ? JobStatus.CANCELED : JobStatus.FAILED;
+                recordTerminalInitializingJobState(
+                        ctx, terminalStatus, ctx.isCancelled() ? null : errorMsg);
+            }
+        } finally {
+            Thread.currentThread().setContextClassLoader(originalTccl);
+            initializingJobs.remove(jobId, ctx);
+        }
+    }
+
+    private void recordTerminalInitializingJobState(
+            InitializingJobContext ctx, JobStatus status, String errorMessage) {
+        if (!ctx.terminalRecorded.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            if (jobHistoryService != null) {
+                JobHistoryService.JobState terminalState =
+                        new JobHistoryService.JobState(
+                                ctx.getJobId(),
+                                ctx.getJobName(),
+                                status,
+                                ctx.getCreateTime(),
+                                null,
+                                System.currentTimeMillis(),
+                                Collections.emptyMap(),
+                                errorMessage);
+                jobHistoryService.storeFinishedJobState(terminalState);
+            }
+        } catch (Throwable t) {
+            logger.warning(
+                    String.format(
+                            "Failed to store %s history state for initializing job %s: %s",
+                            status, ctx.getJobId(), ExceptionUtils.getMessage(t)));
+        }
+    }
+
+    private void cleanupFailedInitState(long jobId, JobMaster jobMaster) {
+        try {
+            if (runningJobStateIMap != null) {
+                runningJobStateIMap.remove(jobId);
+            }
+            if (runningJobStateTimestampsIMap != null) {
+                runningJobStateTimestampsIMap.remove(jobId);
+            }
+            if (jobMaster != null && jobMaster.getPhysicalPlan() != null) {
+                jobMaster
+                        .getPhysicalPlan()
+                        .getPipelineList()
+                        .forEach(
+                                pipeline -> {
+                                    PipelineLocation pipelineLocation =
+                                            pipeline.getPipelineLocation();
+                                    if (runningJobStateIMap != null) {
+                                        runningJobStateIMap.remove(pipelineLocation);
+                                    }
+                                    if (runningJobStateTimestampsIMap != null) {
+                                        runningJobStateTimestampsIMap.remove(pipelineLocation);
+                                    }
+                                    pipeline.getCoordinatorVertexList()
+                                            .forEach(
+                                                    v -> {
+                                                        if (runningJobStateIMap != null) {
+                                                            runningJobStateIMap.remove(
+                                                                    v.getTaskGroupLocation());
+                                                        }
+                                                        if (runningJobStateTimestampsIMap != null) {
+                                                            runningJobStateTimestampsIMap.remove(
+                                                                    v.getTaskGroupLocation());
+                                                        }
+                                                    });
+                                    pipeline.getPhysicalVertexList()
+                                            .forEach(
+                                                    v -> {
+                                                        if (runningJobStateIMap != null) {
+                                                            runningJobStateIMap.remove(
+                                                                    v.getTaskGroupLocation());
+                                                        }
+                                                        if (runningJobStateTimestampsIMap != null) {
+                                                            runningJobStateTimestampsIMap.remove(
+                                                                    v.getTaskGroupLocation());
+                                                        }
+                                                    });
+                                });
+            }
+        } catch (Throwable cleanupErr) {
+            logger.warning(
+                    String.format(
+                            "Failed to clean up partial init state for job %s: %s",
+                            jobId, ExceptionUtils.getMessage(cleanupErr)));
+        }
+    }
+
     public PassiveCompletableFuture<Void> submitJob(
             long jobId, Data jobImmutableInformation, boolean isStartWithSavePoint) {
         CompletableFuture<Void> jobSubmitFuture = new CompletableFuture<>();
@@ -1494,6 +1895,7 @@ public class CoordinatorService {
                         }
                         runningJobMasterMap.remove(jobId);
                         pendingJobQueue.removeById(jobId);
+                        cleanupFailedInitState(jobId, jobMaster);
                     }
                 });
         return new PassiveCompletableFuture<>(jobSubmitFuture);
@@ -1511,6 +1913,9 @@ public class CoordinatorService {
     }
 
     private JobStatus resolveSourceJobStatusForRestore(long sourceJobId) {
+        if (initializingJobs.containsKey(sourceJobId)) {
+            return JobStatus.INITIALIZING;
+        }
         if (pendingJobQueue.contains(sourceJobId)) {
             return JobStatus.PENDING;
         }
@@ -1586,9 +1991,28 @@ public class CoordinatorService {
         }
     }
 
+    private boolean cancelInitializingJob(long jobId) {
+        InitializingJobContext ctx = initializingJobs.get(jobId);
+        if (ctx == null) {
+            return false;
+        }
+        ctx.cancelled.set(true);
+        Future<?> future = ctx.future;
+        // Cooperative cancellation only (mayInterruptIfRunning = false) so running DAG build /
+        // Hadoop / HiveMetaStoreClient initialization is never interrupted mid-<clinit>.
+        if (future != null && future.cancel(false)) {
+            if (initializingJobs.remove(jobId, ctx)) {
+                recordTerminalInitializingJobState(ctx, JobStatus.CANCELED, null);
+            }
+        }
+        logger.info(String.format("Marked initializing job %s as cancelled", jobId));
+        return true;
+    }
+
     public PassiveCompletableFuture<Void> cancelJob(long jobId) {
         JobMaster runningJobMaster = getJobMaster(jobId);
         if (runningJobMaster == null) {
+            cancelInitializingJob(jobId);
             CompletableFuture<Void> future = new CompletableFuture<>();
             future.complete(null);
             return new PassiveCompletableFuture<>(future);
@@ -1612,6 +2036,7 @@ public class CoordinatorService {
     public PassiveCompletableFuture<Void> stopJob(long jobId) {
         JobMaster runningJobMaster = getJobMaster(jobId);
         if (runningJobMaster == null) {
+            cancelInitializingJob(jobId);
             CompletableFuture<Void> future = new CompletableFuture<>();
             future.complete(null);
             return new PassiveCompletableFuture<>(future);
@@ -1637,10 +2062,16 @@ public class CoordinatorService {
         }
         JobMaster runningJobMaster = runningJobMasterMap.get(jobId);
         if (runningJobMaster == null) {
+            if (initializingJobs.containsKey(jobId)) {
+                return JobStatus.INITIALIZING;
+            }
             return resolveHistoryStatus(jobHistoryService.getJobDetailState(jobId));
         }
         JobStatus jobStatus = runningJobMaster.getJobStatus();
         if (jobStatus == null) {
+            if (initializingJobs.containsKey(jobId)) {
+                return JobStatus.INITIALIZING;
+            }
             return resolveHistoryStatus(jobHistoryService.getFinishedJobStateImap().get(jobId));
         }
         return jobStatus;

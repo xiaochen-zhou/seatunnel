@@ -58,6 +58,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -145,6 +146,40 @@ public class CheckpointManager {
             IMap<Object, Object> runningJobStateIMap,
             SeaTunnelEngineContext engineContext,
             CheckpointMonitorService checkpointMonitorService) {
+        this(
+                jobId,
+                isRestoreJob,
+                restoreMode,
+                restoreSourceJobId,
+                masterFailoverRestore,
+                nodeEngine,
+                jobMaster,
+                checkpointPlanMap,
+                checkpointConfig,
+                checkpointStorage,
+                executorService,
+                runningJobStateIMap,
+                engineContext,
+                checkpointMonitorService,
+                null);
+    }
+
+    public CheckpointManager(
+            long jobId,
+            boolean isRestoreJob,
+            RestoreMode restoreMode,
+            Long restoreSourceJobId,
+            boolean masterFailoverRestore,
+            NodeEngine nodeEngine,
+            JobMaster jobMaster,
+            Map<Integer, CheckpointPlan> checkpointPlanMap,
+            CheckpointConfig checkpointConfig,
+            CheckpointStorage checkpointStorage,
+            ExecutorService executorService,
+            IMap<Object, Object> runningJobStateIMap,
+            SeaTunnelEngineContext engineContext,
+            CheckpointMonitorService checkpointMonitorService,
+            Map<Integer, PipelineState> preloadedRestoreStates) {
         this.jobId = jobId;
         this.nodeEngine = nodeEngine;
         this.jobMaster = jobMaster;
@@ -178,12 +213,22 @@ public class CheckpointManager {
                                             }
                                             if (pipelineState == null
                                                     && restoreSourceJobId != null) {
-                                                pipelineState =
-                                                        getLatestCheckpointStateByType(
-                                                                String.valueOf(restoreSourceJobId),
-                                                                String.valueOf(
-                                                                        plan.getPipelineId()),
-                                                                restoreMode);
+                                                if (!masterFailoverRestore
+                                                        && preloadedRestoreStates != null
+                                                        && preloadedRestoreStates.containsKey(
+                                                                plan.getPipelineId())) {
+                                                    pipelineState =
+                                                            preloadedRestoreStates.get(
+                                                                    plan.getPipelineId());
+                                                } else {
+                                                    pipelineState =
+                                                            getLatestCheckpointStateByType(
+                                                                    String.valueOf(
+                                                                            restoreSourceJobId),
+                                                                    String.valueOf(
+                                                                            plan.getPipelineId()),
+                                                                    restoreMode);
+                                                }
                                             }
                                             if (pipelineState != null) {
                                                 long checkpointId = pipelineState.getCheckpointId();
@@ -223,15 +268,32 @@ public class CheckpointManager {
             return checkpointStorage.getLatestCheckpointByJobIdAndPipelineId(
                     sourceJobId, pipelineId);
         }
+        Map<PipelineState, CompletedCheckpoint> decodedCache = new IdentityHashMap<>();
         List<PipelineState> pipelineStates =
-                checkpointStorage.getCheckpointsByJobIdAndPipelineId(sourceJobId, pipelineId);
+                checkpointStorage.getLatestCheckpointsByJobIdAndPipelineId(
+                        sourceJobId,
+                        pipelineId,
+                        state -> {
+                            CompletedCheckpoint checkpoint = deserializeCheckpoint(state);
+                            decodedCache.put(state, checkpoint);
+                            return CheckpointRestoreUtils.matchesRestoreCheckpointType(
+                                    checkpoint.getCheckpointType(), restoreMode);
+                        });
         return pipelineStates.stream()
                 .filter(
-                        state ->
-                                CheckpointRestoreUtils.matchesRestoreCheckpointType(
-                                        deserializeCheckpoint(state).getCheckpointType(),
-                                        restoreMode))
-                .max(Comparator.comparingLong(PipelineState::getCheckpointId))
+                        state -> {
+                            CompletedCheckpoint checkpoint =
+                                    decodedCache.computeIfAbsent(
+                                            state, this::deserializeCheckpoint);
+                            return CheckpointRestoreUtils.matchesRestoreCheckpointType(
+                                    checkpoint.getCheckpointType(), restoreMode);
+                        })
+                .max(
+                        Comparator.comparingLong(
+                                        (PipelineState s) -> decodedCache.get(s).getCheckpointId())
+                                .thenComparingLong(
+                                        (PipelineState s) ->
+                                                decodedCache.get(s).getCompletedTimestamp()))
                 .orElse(null);
     }
 

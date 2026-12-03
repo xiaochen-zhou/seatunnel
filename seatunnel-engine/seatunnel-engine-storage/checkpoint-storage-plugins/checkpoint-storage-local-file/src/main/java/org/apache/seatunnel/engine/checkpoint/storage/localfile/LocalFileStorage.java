@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.apache.seatunnel.engine.checkpoint.storage.constants.StorageConstants.STORAGE_NAME_SPACE;
@@ -269,6 +270,62 @@ public class LocalFileStorage extends AbstractCheckpointStorage {
                     }
                 });
         return pipelineStates;
+    }
+
+    @Override
+    public List<PipelineState> getLatestCheckpointsByPredicate(
+            String jobId, Predicate<PipelineState> matcher) throws CheckpointStorageException {
+        return findLocalLatestCheckpoints(jobId, null, matcher);
+    }
+
+    @Override
+    public List<PipelineState> getLatestCheckpointsByJobIdAndPipelineId(
+            String jobId, String pipelineId, Predicate<PipelineState> matcher)
+            throws CheckpointStorageException {
+        return findLocalLatestCheckpoints(jobId, pipelineId, matcher);
+    }
+
+    private List<PipelineState> findLocalLatestCheckpoints(
+            String jobId, String targetPipelineId, Predicate<PipelineState> matcher)
+            throws CheckpointStorageException {
+        File filePath = new File(getStorageParentDirectory() + jobId);
+        if (!filePath.exists()) {
+            return new ArrayList<>();
+        }
+        Collection<File> fileList;
+        try {
+            fileList = FileUtils.listFiles(filePath, FILE_EXTENSIONS, true);
+        } catch (Exception e) {
+            if (e.getCause() instanceof NoSuchFileException) {
+                return new ArrayList<>();
+            }
+            throw new CheckpointStorageException("Failed to list checkpoints for job " + jobId, e);
+        }
+        if (fileList.isEmpty()) {
+            log.info("No checkpoint found for this job, the job id is: " + jobId);
+            return new ArrayList<>();
+        }
+        Map<String, File> fileMap =
+                fileList.stream()
+                        .collect(
+                                Collectors.toMap(
+                                        File::getName, Function.identity(), (v1, v2) -> v2));
+        return findLatestCheckpointsByPredicate(
+                fileMap.keySet(),
+                targetPipelineId,
+                matcher,
+                fileName -> {
+                    File file = fileMap.get(fileName);
+                    try {
+                        byte[] data = FileUtils.readFileToByteArray(file);
+                        return deserializeCheckPointData(data);
+                    } catch (IOException e) {
+                        throw new CheckpointStorageException(
+                                "Failed to read checkpoint data from file "
+                                        + file.getAbsolutePath(),
+                                e);
+                    }
+                });
     }
 
     @Override

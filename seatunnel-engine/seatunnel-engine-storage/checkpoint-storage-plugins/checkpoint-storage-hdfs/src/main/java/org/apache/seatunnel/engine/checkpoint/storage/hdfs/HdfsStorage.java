@@ -44,6 +44,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.apache.seatunnel.engine.checkpoint.storage.constants.StorageConstants.STORAGE_NAME_SPACE;
 
@@ -231,6 +232,33 @@ public class HdfsStorage extends AbstractCheckpointStorage {
                     }
                 });
         return pipelineStates;
+    }
+
+    @Override
+    public List<PipelineState> getLatestCheckpointsByPredicate(
+            String jobId, Predicate<PipelineState> matcher) throws CheckpointStorageException {
+        String path = getStorageParentDirectory() + jobId;
+        List<String> fileNames = getFileNames(path);
+        if (fileNames.isEmpty()) {
+            log.info("No checkpoint found for this job, the job id is: " + jobId);
+            return new ArrayList<>();
+        }
+        return findLatestCheckpointsByPredicate(
+                fileNames, null, matcher, file -> readPipelineState(file, jobId));
+    }
+
+    @Override
+    public List<PipelineState> getLatestCheckpointsByJobIdAndPipelineId(
+            String jobId, String pipelineId, Predicate<PipelineState> matcher)
+            throws CheckpointStorageException {
+        String path = getStorageParentDirectory() + jobId;
+        List<String> fileNames = getFileNames(path);
+        if (fileNames.isEmpty()) {
+            log.info("No checkpoint found for this job, the job id is: " + jobId);
+            return new ArrayList<>();
+        }
+        return findLatestCheckpointsByPredicate(
+                fileNames, pipelineId, matcher, file -> readPipelineState(file, jobId));
     }
 
     @Override

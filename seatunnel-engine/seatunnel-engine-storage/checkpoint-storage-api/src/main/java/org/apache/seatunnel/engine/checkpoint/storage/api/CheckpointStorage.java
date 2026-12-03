@@ -24,6 +24,8 @@ import org.apache.seatunnel.engine.checkpoint.storage.PipelineState;
 import org.apache.seatunnel.engine.checkpoint.storage.exception.CheckpointStorageException;
 
 import java.util.List;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 public interface CheckpointStorage {
 
@@ -85,6 +87,28 @@ public interface CheckpointStorage {
      */
     List<PipelineState> getCheckpointsByJobIdAndPipelineId(String jobId, String pipelineId)
             throws CheckpointStorageException;
+
+    /**
+     * Find the latest matching checkpoints per pipeline in reverse checkpointId order.
+     *
+     * <p>Storage plugins that encode pipelineId and checkpointId in file names override this method
+     * to read only until the highest matching checkpointId per pipeline is found, avoiding full
+     * directory deserialization. The default implementation falls back to {@link
+     * #getAllCheckpoints(String)} for backward compatibility.
+     */
+    default List<PipelineState> getLatestCheckpointsByPredicate(
+            String jobId, Predicate<PipelineState> matcher) throws CheckpointStorageException {
+        return getAllCheckpoints(jobId).stream().filter(matcher).collect(Collectors.toList());
+    }
+
+    /** Find the latest matching checkpoints for a single pipeline in reverse checkpointId order. */
+    default List<PipelineState> getLatestCheckpointsByJobIdAndPipelineId(
+            String jobId, String pipelineId, Predicate<PipelineState> matcher)
+            throws CheckpointStorageException {
+        return getCheckpointsByJobIdAndPipelineId(jobId, pipelineId).stream()
+                .filter(matcher)
+                .collect(Collectors.toList());
+    }
 
     /**
      * Delete all checkpoint data under the job

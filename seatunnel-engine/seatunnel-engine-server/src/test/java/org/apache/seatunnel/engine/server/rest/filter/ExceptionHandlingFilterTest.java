@@ -26,6 +26,7 @@ import javax.servlet.http.HttpServletResponse;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -84,5 +85,26 @@ public class ExceptionHandlingFilterTest {
                         "Caused by: java.lang.IllegalStateException: Table tc_ods.PAY.test_tbl does not exist in Catalog Paimon."),
                 json);
         Assertions.assertTrue(json.contains("at org.apache.seatunnel"), json);
+    }
+
+    @Test
+    void testRejectedExecutionReturns503ServiceUnavailable() throws Exception {
+        StringWriter body = new StringWriter();
+        HttpServletResponse response = mock(HttpServletResponse.class);
+        when(response.getWriter()).thenReturn(new PrintWriter(body));
+
+        ExceptionHandlingFilter filter = new ExceptionHandlingFilter();
+        filter.init(null);
+        FilterChain chain =
+                (req, resp) -> {
+                    throw new RejectedExecutionException("Async submit queue full");
+                };
+
+        filter.doFilter(mock(ServletRequest.class), response, chain);
+
+        verify(response).setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+        String json = body.toString();
+        Assertions.assertTrue(json.contains("Async submit queue full"), json);
+        Assertions.assertTrue(json.contains("\"status\":\"fail\""), json);
     }
 }

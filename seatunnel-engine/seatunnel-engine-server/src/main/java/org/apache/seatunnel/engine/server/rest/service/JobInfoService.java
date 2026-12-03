@@ -31,6 +31,8 @@ import org.apache.seatunnel.engine.core.job.JobDAGInfo;
 import org.apache.seatunnel.engine.core.job.JobImmutableInformation;
 import org.apache.seatunnel.engine.core.job.JobInfo;
 import org.apache.seatunnel.engine.core.job.RestoreMode;
+import org.apache.seatunnel.engine.server.CoordinatorService;
+import org.apache.seatunnel.engine.server.CoordinatorService.InitializingJobContext;
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.master.JobHistoryService.JobState;
 import org.apache.seatunnel.engine.server.operation.GetJobStatusOperation;
@@ -81,6 +83,11 @@ public class JobInfoService extends BaseService {
 
         if (jobInfo != null) {
             return convertToJson(jobInfo, jobId);
+        }
+
+        InitializingJobContext initCtx = getInitializingJobOnMaster(jobId);
+        if (initCtx != null) {
+            return buildInitializingJobInfoJson(initCtx);
         }
 
         JobState finishedJobState =
@@ -233,17 +240,30 @@ public class JobInfoService extends BaseService {
     public JsonArray getRunningJobsJson() {
         IMap<Long, JobInfo> values = getRunningJobInfoMap();
         SeaTunnelServer seaTunnelServer = getSeaTunnelServer(true);
-        return values.entrySet().stream()
+        Set<Long> seenJobIds = new HashSet<>();
+        JsonArray out = new JsonArray();
+        values.entrySet().stream()
                 .filter(entry -> shouldShowAsRunningJob(seaTunnelServer, entry.getKey()))
                 .sorted(
                         Comparator.comparing(
                                 entry -> entry.getValue().getInitializationTimestamp(),
                                 Comparator.reverseOrder()))
-                .map(
-                        jobInfoEntry ->
-                                convertToJson(
-                                        jobInfoEntry.getValue(), jobInfoEntry.getKey(), false))
-                .collect(JsonArray::new, JsonArray::add, JsonArray::add);
+                .forEach(
+                        jobInfoEntry -> {
+                            seenJobIds.add(jobInfoEntry.getKey());
+                            out.add(
+                                    convertToJson(
+                                            jobInfoEntry.getValue(), jobInfoEntry.getKey(), false));
+                        });
+        if (seaTunnelServer != null && seaTunnelServer.getCoordinatorService() != null) {
+            seaTunnelServer.getCoordinatorService().getInitializingJobs().stream()
+                    .filter(ctx -> !seenJobIds.contains(ctx.getJobId()))
+                    .sorted(
+                            Comparator.comparingLong(InitializingJobContext::getCreateTime)
+                                    .reversed())
+                    .forEach(ctx -> out.add(buildInitializingJobInfoJson(ctx)));
+        }
+        return out;
     }
 
     /**
@@ -303,6 +323,26 @@ public class JobInfoService extends BaseService {
                             .add(RestConstant.CREATE_TIME, createTime));
         }
 
+        if (seaTunnelServer != null && seaTunnelServer.getCoordinatorService() != null) {
+            for (InitializingJobContext initCtx :
+                    seaTunnelServer.getCoordinatorService().getInitializingJobs()) {
+                if (jobIds.contains(initCtx.getJobId())) {
+                    continue;
+                }
+                jobIds.add(initCtx.getJobId());
+                String createTime =
+                        DateTimeUtils.toString(
+                                initCtx.getCreateTime(),
+                                DateTimeUtils.Formatter.YYYY_MM_DD_HH_MM_SS);
+                out.add(
+                        new JsonObject()
+                                .add(RestConstant.JOB_ID, String.valueOf(initCtx.getJobId()))
+                                .add(RestConstant.JOB_NAME, initCtx.getJobName())
+                                .add(RestConstant.JOB_STATUS, JobStatus.INITIALIZING.toString())
+                                .add(RestConstant.CREATE_TIME, createTime));
+            }
+        }
+
         if (!runningJobBasicInfoCache.isEmpty() && !jobIds.isEmpty()) {
             runningJobBasicInfoCache.keySet().removeIf(id -> !jobIds.contains(id));
         }
@@ -333,6 +373,38 @@ public class JobInfoService extends BaseService {
                     TimeUnit.NANOSECONDS.toMillis(decodeTotalNs));
         }
         return out;
+    }
+
+    private InitializingJobContext getInitializingJobOnMaster(long jobId) {
+        if (nodeEngine == null
+                || nodeEngine.getNode() == null
+                || nodeEngine.getNode().getNodeExtension() == null) {
+            return null;
+        }
+        SeaTunnelServer seaTunnelServer = getSeaTunnelServer(true);
+        if (seaTunnelServer == null) {
+            return null;
+        }
+        CoordinatorService coordinatorService = seaTunnelServer.getCoordinatorService();
+        return coordinatorService == null ? null : coordinatorService.getInitializingJob(jobId);
+    }
+
+    private JsonObject buildInitializingJobInfoJson(InitializingJobContext initCtx) {
+        return new JsonObject()
+                .add(RestConstant.JOB_ID, String.valueOf(initCtx.getJobId()))
+                .add(RestConstant.JOB_NAME, initCtx.getJobName())
+                .add(RestConstant.JOB_STATUS, JobStatus.INITIALIZING.toString())
+                .add(RestConstant.ERROR_MSG, "")
+                .add(
+                        RestConstant.CREATE_TIME,
+                        DateTimeUtils.toString(
+                                initCtx.getCreateTime(),
+                                DateTimeUtils.Formatter.YYYY_MM_DD_HH_MM_SS))
+                .add(RestConstant.START_TIME, "")
+                .add(RestConstant.FINISH_TIME, "")
+                .add(RestConstant.JOB_DAG, new JsonObject())
+                .add(RestConstant.PLUGIN_JARS_URLS, new JsonArray())
+                .add(RestConstant.METRICS, new JsonObject());
     }
 
     private IMap<Long, JobInfo> getRunningJobInfoMap() {

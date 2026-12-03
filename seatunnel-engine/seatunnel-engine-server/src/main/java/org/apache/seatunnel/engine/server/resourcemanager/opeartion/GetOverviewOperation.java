@@ -35,8 +35,10 @@ import com.hazelcast.spi.impl.operationservice.Operation;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Slf4j
 public class GetOverviewOperation extends Operation implements IdentifiedDataSerializable {
@@ -91,10 +93,16 @@ public class GetOverviewOperation extends Operation implements IdentifiedDataSer
         overviewInfo.setTotalSlot(assignedSlots.size() + unassignedSlots.size());
         overviewInfo.setUnassignedSlot(unassignedSlots.size());
         overviewInfo.setWorkers(resourceManager.workerCount(tags));
-        overviewInfo.setRunningJobs(
-                runningJobInfo.keySet().stream()
-                        .filter(server.getCoordinatorService()::shouldShowAsRunningJob)
-                        .count());
+        Set<Long> visibleRunningJobIds = new HashSet<>();
+        for (Long jobId : runningJobInfo.keySet()) {
+            if (server.getCoordinatorService().shouldShowAsRunningJob(jobId)) {
+                visibleRunningJobIds.add(jobId);
+            }
+        }
+        server.getCoordinatorService()
+                .getInitializingJobs()
+                .forEach(ctx -> visibleRunningJobIds.add(ctx.getJobId()));
+        overviewInfo.setRunningJobs(visibleRunningJobIds.size());
         overviewInfo.setFailedJobs(
                 finishedJob.values().stream()
                         .filter(
