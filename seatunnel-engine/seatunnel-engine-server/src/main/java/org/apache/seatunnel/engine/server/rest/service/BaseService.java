@@ -1307,7 +1307,11 @@ public abstract class BaseService {
                 return;
             }
             if (isStopWithSavePoint) {
-                coordinatorService.savePoint(jobId);
+                PassiveCompletableFuture<Void> savePointFuture =
+                        coordinatorService.savePoint(jobId);
+                if (savePointFuture.isCompletedExceptionally()) {
+                    savePointFuture.join();
+                }
             } else {
                 coordinatorService.cancelJob(jobId);
             }

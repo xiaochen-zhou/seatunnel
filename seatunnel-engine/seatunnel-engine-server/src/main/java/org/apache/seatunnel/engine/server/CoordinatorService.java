@@ -38,6 +38,7 @@ import org.apache.seatunnel.engine.common.config.JobConfig;
 import org.apache.seatunnel.engine.common.config.server.ConnectorJarStorageConfig;
 import org.apache.seatunnel.engine.common.config.server.HttpConfig;
 import org.apache.seatunnel.engine.common.config.server.ScheduleStrategy;
+import org.apache.seatunnel.engine.common.config.server.SlotServiceConfig;
 import org.apache.seatunnel.engine.common.exception.JobException;
 import org.apache.seatunnel.engine.common.exception.JobNotFoundException;
 import org.apache.seatunnel.engine.common.exception.JobRestoreInProgressException;
@@ -80,6 +81,7 @@ import org.apache.seatunnel.engine.server.master.cleanup.JobCleanupRecord;
 import org.apache.seatunnel.engine.server.master.cleanup.PipelineCleanupRecord;
 import org.apache.seatunnel.engine.server.metrics.JobMetricsUtil;
 import org.apache.seatunnel.engine.server.resourcemanager.NoEnoughResourceException;
+import org.apache.seatunnel.engine.server.resourcemanager.OrphanSlotReconciler;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManagerFactory;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
@@ -281,6 +283,10 @@ public class CoordinatorService {
 
     private final ScheduledExecutorService pipelineCleanupScheduler;
 
+    private final ScheduledExecutorService orphanSlotReconcileScheduler;
+
+    private final OrphanSlotReconciler orphanSlotReconciler;
+
     private final EngineConfig engineConfig;
 
     private final ResourceManagerFactory resourceManagerFactory;
@@ -348,6 +354,33 @@ public class CoordinatorService {
                 PIPELINE_CLEANUP_INTERVAL_SECONDS,
                 PIPELINE_CLEANUP_INTERVAL_SECONDS,
                 TimeUnit.SECONDS);
+        SlotServiceConfig slotServiceConfig =
+                engineConfig != null && engineConfig.getSlotServiceConfig() != null
+                        ? engineConfig.getSlotServiceConfig()
+                        : new SlotServiceConfig();
+        this.orphanSlotReconciler =
+                new OrphanSlotReconciler(
+                        slotServiceConfig.isOrphanSlotReclaimEnabled(),
+                        TimeUnit.SECONDS.toMillis(
+                                slotServiceConfig.getOrphanSlotReclaimGraceSeconds()),
+                        slotServiceConfig.isOrphanSlotReclaimDryRun(),
+                        this::isReadyForOrphanSlotReconciliation,
+                        () -> this.resourceManager,
+                        this::collectCoordinatorProtectedJobIds,
+                        this::collectValidSlotSnapshot);
+        if (slotServiceConfig.isOrphanSlotReclaimEnabled()) {
+            this.orphanSlotReconcileScheduler =
+                    Executors.newSingleThreadScheduledExecutor(
+                            new ThreadFactoryBuilder()
+                                    .setNameFormat("seatunnel-orphan-slot-reconcile-%d")
+                                    .setDaemon(true)
+                                    .build());
+            int intervalSeconds = slotServiceConfig.getOrphanSlotReclaimIntervalSeconds();
+            this.orphanSlotReconcileScheduler.scheduleWithFixedDelay(
+                    this::reconcileOrphanSlots, intervalSeconds, intervalSeconds, TimeUnit.SECONDS);
+        } else {
+            this.orphanSlotReconcileScheduler = null;
+        }
         scheduleStrategy = engineConfig.getScheduleStrategy();
         isWaitStrategy = scheduleStrategy.equals(ScheduleStrategy.WAIT);
     }
@@ -778,6 +811,118 @@ public class CoordinatorService {
                             "Unexpected exception in pending pipeline cleanup: %s",
                             ExceptionUtils.getMessage(t)),
                     t);
+        }
+    }
+
+    @VisibleForTesting
+    OrphanSlotReconciler.ReconcileResult reconcileOrphanSlots() {
+        try {
+            return orphanSlotReconciler.reconcileOnce();
+        } catch (Throwable t) {
+            logger.warning(
+                    String.format(
+                            "Unexpected exception in orphan slot reconciliation: %s",
+                            ExceptionUtils.getMessage(t)),
+                    t);
+            return OrphanSlotReconciler.ReconcileResult.skipped();
+        }
+    }
+
+    private boolean isReadyForOrphanSlotReconciliation() {
+        PassiveCompletableFuture<?> restoreFuture = this.restoreAllJobFromMasterNodeSwitchFuture;
+        return isActive
+                && restoreFuture != null
+                && restoreFuture.isDone()
+                && !restoreFuture.isCompletedExceptionally()
+                && !restoreFuture.isCancelled();
+    }
+
+    private Set<Long> collectCoordinatorProtectedJobIds() {
+        Set<Long> protectedJobIds = new HashSet<>(initializingJobs.keySet());
+        protectedJobIds.addAll(schedulingPendingJobIds);
+        for (JobMaster jobMaster : schedulingJobMasters) {
+            if (jobMaster != null && jobMaster.getJobImmutableInformation() != null) {
+                protectedJobIds.add(jobMaster.getJobImmutableInformation().getJobId());
+            }
+        }
+        return protectedJobIds;
+    }
+
+    @VisibleForTesting
+    OrphanSlotReconciler.ValidSlotSnapshot collectValidSlotSnapshot() {
+        IMap<PipelineLocation, Map<TaskGroupLocation, SlotProfile>> ownedMap =
+                this.ownedSlotProfilesIMap;
+        if (ownedMap == null) {
+            return null;
+        }
+        Map<TaskGroupLocation, SlotProfile> ownedByTaskGroup = new HashMap<>();
+        Set<SlotProfile> validSlots = new HashSet<>();
+        for (Map<TaskGroupLocation, SlotProfile> pipelineSlots : ownedMap.values()) {
+            if (pipelineSlots == null) {
+                continue;
+            }
+            for (Map.Entry<TaskGroupLocation, SlotProfile> entry : pipelineSlots.entrySet()) {
+                TaskGroupLocation location = entry.getKey();
+                SlotProfile profile = entry.getValue();
+                if (location != null && profile != null) {
+                    ownedByTaskGroup.put(location, profile);
+                    validSlots.add(profile);
+                }
+            }
+        }
+
+        // Include completed pre-apply slots that have not yet been promoted into
+        // ownedSlotProfilesIMap. Skip task groups already recorded in ownedSlotProfilesIMap so
+        // stale pre-apply entries superseded by reallocateSlotForTaskGroup cannot whitelist leaked
+        // slots.
+        collectPreApplyValidSlots(runningJobMasterMap.values(), ownedByTaskGroup, validSlots);
+        for (PendingJobInfo pendingJobInfo : pendingJobQueue.getJobIdMap().values()) {
+            if (pendingJobInfo != null && pendingJobInfo.getJobMaster() != null) {
+                collectPreApplyValidSlots(
+                        Collections.singleton(pendingJobInfo.getJobMaster()),
+                        ownedByTaskGroup,
+                        validSlots);
+            }
+        }
+        collectPreApplyValidSlots(schedulingJobMasters, ownedByTaskGroup, validSlots);
+
+        return new OrphanSlotReconciler.ValidSlotSnapshot(
+                validSlots, collectCoordinatorProtectedJobIds());
+    }
+
+    private static void collectPreApplyValidSlots(
+            Collection<JobMaster> jobMasters,
+            Map<TaskGroupLocation, SlotProfile> ownedByTaskGroup,
+            Set<SlotProfile> validSlots) {
+        if (jobMasters == null || jobMasters.isEmpty()) {
+            return;
+        }
+        for (JobMaster jobMaster : jobMasters) {
+            if (jobMaster == null || jobMaster.getPhysicalPlan() == null) {
+                continue;
+            }
+            Map<TaskGroupLocation, CompletableFuture<SlotProfile>> preApplyFutures =
+                    jobMaster.getPhysicalPlan().getPreApplyResourceFutures();
+            if (preApplyFutures == null || preApplyFutures.isEmpty()) {
+                continue;
+            }
+            for (Map.Entry<TaskGroupLocation, CompletableFuture<SlotProfile>> entry :
+                    preApplyFutures.entrySet()) {
+                TaskGroupLocation location = entry.getKey();
+                CompletableFuture<SlotProfile> future = entry.getValue();
+                if (location == null
+                        || future == null
+                        || ownedByTaskGroup.containsKey(location)
+                        || !future.isDone()
+                        || future.isCompletedExceptionally()
+                        || future.isCancelled()) {
+                    continue;
+                }
+                SlotProfile profile = future.getNow(null);
+                if (profile != null) {
+                    validSlots.add(profile);
+                }
+            }
         }
     }
 
@@ -1346,6 +1491,9 @@ public class CoordinatorService {
                 }
                 initCoordinatorService();
                 pendingJobScheduleEpoch.incrementAndGet();
+                if (orphanSlotReconciler != null) {
+                    orphanSlotReconciler.clear();
+                }
                 isActive = true;
                 startPendingJobScheduleThread();
                 seaTunnelServer.startRealtimeMetricsService(this);
@@ -1382,6 +1530,9 @@ public class CoordinatorService {
             return;
         }
         pendingJobScheduleEpoch.incrementAndGet();
+        if (orphanSlotReconciler != null) {
+            orphanSlotReconciler.clear();
+        }
         // Cooperatively cancel any asynchronously accepted REST jobs still building/queued without
         // interrupting running build threads (which could poison static classloaders / Hadoop FS).
         List<InitializingJobContext> staleInitializingJobs =
@@ -1929,37 +2080,57 @@ public class CoordinatorService {
     }
 
     public PassiveCompletableFuture<Void> savePoint(long jobId) {
-        CompletableFuture<Void> voidCompletableFuture = new CompletableFuture<>();
-        if (!runningJobMasterMap.containsKey(jobId)) {
+        if (initializingJobs.containsKey(jobId) || pendingJobQueue.contains(jobId)) {
+            JobStatus status =
+                    pendingJobQueue.contains(jobId) ? JobStatus.PENDING : JobStatus.INITIALIZING;
+            logger.info(
+                    String.format(
+                            "Job %s is in %s state with no running state to savepoint; delegating stop-with-savepoint to cancelJob",
+                            jobId, status));
+            return cancelJob(jobId);
+        }
+        JobMaster targetJobMaster = runningJobMasterMap.get(jobId);
+        if (targetJobMaster == null) {
+            CompletableFuture<Void> voidCompletableFuture = new CompletableFuture<>();
             SavePointFailedException exception =
                     new SavePointFailedException(
                             "The job with id '" + jobId + "' not running, save point failed");
             logger.warning(exception);
             voidCompletableFuture.completeExceptionally(exception);
-        } else {
-            voidCompletableFuture =
-                    new PassiveCompletableFuture<>(
-                            CompletableFuture.supplyAsync(
-                                    () -> {
-                                        JobMaster runningJobMaster = runningJobMasterMap.get(jobId);
-                                        if (!runningJobMaster.savePoint().join()) {
-                                            throw new SavePointFailedException(
-                                                    "The job with id '"
-                                                            + jobId
-                                                            + "' save point failed");
-                                        }
-                                        try {
-                                            waitForJobComplete(jobId).get();
-                                        } catch (Throwable e) {
-                                            logger.warning(
-                                                    String.format(
-                                                            "The job with id '%s' waiting state complete failed",
-                                                            jobId));
-                                        }
-                                        return null;
-                                    },
-                                    executorService));
+            return new PassiveCompletableFuture<>(voidCompletableFuture);
         }
+        if (targetJobMaster.isCheckpointDisabled()) {
+            logger.info(
+                    String.format(
+                            "Job %s has checkpoint disabled; delegating stop-with-savepoint to cancelJob",
+                            jobId));
+            return cancelJob(jobId);
+        }
+        CompletableFuture<Void> voidCompletableFuture =
+                CompletableFuture.supplyAsync(
+                        () -> {
+                            JobMaster runningJobMaster = runningJobMasterMap.get(jobId);
+                            if (runningJobMaster == null) {
+                                throw new SavePointFailedException(
+                                        "The job with id '"
+                                                + jobId
+                                                + "' not running, save point failed");
+                            }
+                            if (!runningJobMaster.savePoint().join()) {
+                                throw new SavePointFailedException(
+                                        "The job with id '" + jobId + "' save point failed");
+                            }
+                            try {
+                                waitForJobComplete(jobId).get();
+                            } catch (Throwable e) {
+                                logger.warning(
+                                        String.format(
+                                                "The job with id '%s' waiting state complete failed",
+                                                jobId));
+                            }
+                            return null;
+                        },
+                        executorService);
         return new PassiveCompletableFuture<>(voidCompletableFuture);
     }
 
@@ -2548,9 +2719,13 @@ public class CoordinatorService {
         if (pipelineCleanupScheduler != null) {
             pipelineCleanupScheduler.shutdown();
         }
+        if (orphanSlotReconcileScheduler != null) {
+            orphanSlotReconcileScheduler.shutdown();
+        }
         clearCoordinatorService();
         awaitSchedulerTermination("master active listener", masterActiveListener);
         awaitSchedulerTermination("pipeline cleanup scheduler", pipelineCleanupScheduler);
+        awaitSchedulerTermination("orphan slot reconcile scheduler", orphanSlotReconcileScheduler);
     }
 
     /** return true if this node is a master node and the coordinator service init finished. */

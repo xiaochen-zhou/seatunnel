@@ -46,6 +46,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +55,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -75,6 +77,11 @@ public abstract class AbstractResourceManager implements ResourceManager {
     @Getter private final SlotAllocationStrategy slotAllocationStrategy;
 
     private final FixedSlotReservations fixedSlotReservations = new FixedSlotReservations();
+
+    // Tracks job IDs with active in-flight applyResources() calls so orphan slot reconciliation
+    // never races with newly assigned slots before master ownership bookkeeping finishes.
+    private final ConcurrentHashMap<Long, AtomicInteger> activeSlotRequestJobCounts =
+            new ConcurrentHashMap<>();
 
     // Track master-side slot request cost without changing allocation behavior.
     private final AtomicLong requestSlotOperationSuccessCount = new AtomicLong();
@@ -310,9 +317,44 @@ public abstract class AbstractResourceManager implements ResourceManager {
             log.error("No matched worker with tag filter {}.", tagFilter);
             throw new NoEnoughResourceException();
         }
-        return new ResourceRequestHandler(
-                        jobId, resourceProfile, matchedWorker, this, slotAllocationStrategy)
-                .request(tagFilter);
+        incrementInFlightAllocation(jobId);
+        try {
+            CompletableFuture<List<SlotProfile>> future =
+                    new ResourceRequestHandler(
+                                    jobId,
+                                    resourceProfile,
+                                    matchedWorker,
+                                    this,
+                                    slotAllocationStrategy)
+                            .request(tagFilter);
+            future.whenComplete((profiles, error) -> decrementInFlightAllocation(jobId));
+            return future;
+        } catch (Throwable t) {
+            decrementInFlightAllocation(jobId);
+            throw t;
+        }
+    }
+
+    private void incrementInFlightAllocation(long jobId) {
+        activeSlotRequestJobCounts.compute(
+                jobId,
+                (id, count) -> {
+                    if (count == null) {
+                        return new AtomicInteger(1);
+                    }
+                    count.incrementAndGet();
+                    return count;
+                });
+    }
+
+    private void decrementInFlightAllocation(long jobId) {
+        activeSlotRequestJobCounts.computeIfPresent(
+                jobId, (id, count) -> count.decrementAndGet() <= 0 ? null : count);
+    }
+
+    @Override
+    public Set<Long> getInFlightAllocationJobIds() {
+        return new HashSet<>(activeSlotRequestJobCounts.keySet());
     }
 
     protected boolean supportDynamicWorker() {
@@ -336,6 +378,7 @@ public abstract class AbstractResourceManager implements ResourceManager {
             return;
         }
         isRunning = false;
+        activeSlotRequestJobCounts.clear();
         try {
             closeResourceManager();
         } catch (Exception e) {

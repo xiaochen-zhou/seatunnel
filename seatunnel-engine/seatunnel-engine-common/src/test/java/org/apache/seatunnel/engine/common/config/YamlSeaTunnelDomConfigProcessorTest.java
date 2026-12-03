@@ -18,13 +18,18 @@
 package org.apache.seatunnel.engine.common.config;
 
 import org.apache.seatunnel.api.metadata.MetadataConfig;
+import org.apache.seatunnel.engine.common.config.server.SlotServiceConfig;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Unit tests for {@link YamlSeaTunnelDomConfigProcessor} focusing on Metadata config parsing. */
@@ -52,5 +57,42 @@ public class YamlSeaTunnelDomConfigProcessorTest {
         assertEquals("http://127.0.0.1:8090", metadataConfig.getProperties().get("test_config1"));
         assertEquals("test_metalake", metadataConfig.getProperties().get("test_config2"));
         assertEquals("test", metadataConfig.getProperties().get("test_config3"));
+    }
+
+    @Test
+    public void testParseSlotServiceOrphanSlotReclaimConfig() {
+        SlotServiceConfig defaults = new SlotServiceConfig();
+        assertTrue(defaults.isOrphanSlotReclaimEnabled());
+        assertEquals(60, defaults.getOrphanSlotReclaimIntervalSeconds());
+        assertEquals(60, defaults.getOrphanSlotReclaimGraceSeconds());
+        assertFalse(defaults.isOrphanSlotReclaimDryRun());
+
+        String yaml =
+                "seatunnel:\n"
+                        + "  engine:\n"
+                        + "    slot-service:\n"
+                        + "      dynamic-slot: false\n"
+                        + "      slot-num: 90\n"
+                        + "      orphan-slot-reclaim-enabled: false\n"
+                        + "      orphan-slot-reclaim-interval-seconds: 30\n"
+                        + "      orphan-slot-reclaim-grace-seconds: 120\n"
+                        + "      orphan-slot-reclaim-dry-run: true\n";
+        SeaTunnelConfig config =
+                new YamlSeaTunnelConfigBuilder(
+                                new ByteArrayInputStream(yaml.getBytes(StandardCharsets.UTF_8)))
+                        .build();
+        SlotServiceConfig parsed = config.getEngineConfig().getSlotServiceConfig();
+        assertFalse(parsed.isDynamicSlot());
+        assertEquals(90, parsed.getSlotNum());
+        assertFalse(parsed.isOrphanSlotReclaimEnabled());
+        assertEquals(30, parsed.getOrphanSlotReclaimIntervalSeconds());
+        assertEquals(120, parsed.getOrphanSlotReclaimGraceSeconds());
+        assertTrue(parsed.isOrphanSlotReclaimDryRun());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> parsed.setOrphanSlotReclaimIntervalSeconds(0));
+        assertThrows(
+                IllegalArgumentException.class, () -> parsed.setOrphanSlotReclaimGraceSeconds(-1));
     }
 }

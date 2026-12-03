@@ -160,6 +160,7 @@ class TestOpenApiV2RouteSync {
         worker.setCpuUsage(0.25);
         worker.setMemUsage(0.5);
         worker.setRunningJobIds(Collections.singletonList(42L));
+        worker.setJobSlotCounts(Map.of("42", 1));
         JsonNode snapshotBody =
                 JSON.readTree(
                         new Gson()
@@ -182,6 +183,7 @@ class TestOpenApiV2RouteSync {
         }
         assertTrue(workerBody.path("tags").path("region").isTextual());
         assertTrue(workerBody.path("runningJobIds").get(0).isIntegralNumber());
+        assertTrue(workerBody.path("jobSlotCounts").path("42").isIntegralNumber());
     }
 
     private static void assertType(JsonNode value, JsonNode schema, String field) {

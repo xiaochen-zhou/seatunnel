@@ -1141,7 +1141,8 @@ public class CheckpointCoordinator {
                                 CheckpointCloseReason.CHECKPOINT_INSIDE_ERROR);
                         return;
                     }
-                    if (coordinatorConfig.isCheckpointEnable()) {
+                    if (coordinatorConfig.isCheckpointEnable()
+                            || pendingCheckpoint.getCheckpointType().isSavepoint()) {
                         LOG.debug(
                                 "Start a scheduled task to prevent checkpoint timeouts for barrier {}",
                                 pendingCheckpoint.getInfo());

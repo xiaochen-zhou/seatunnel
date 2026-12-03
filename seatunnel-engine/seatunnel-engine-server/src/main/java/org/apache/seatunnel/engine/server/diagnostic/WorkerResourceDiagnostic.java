@@ -52,4 +52,5 @@ public class WorkerResourceDiagnostic implements Serializable {
     private Double cpuUsage;
     private Double memUsage;
     private List<Long> runningJobIds;
+    private Map<String, Integer> jobSlotCounts;
 }

@@ -784,6 +784,9 @@ public class CoordinatorServiceTest {
         ReflectionUtils.getField(coordinatorService, "pipelineCleanupScheduler")
                 .map(ScheduledExecutorService.class::cast)
                 .ifPresent(this::shutdownScheduler);
+        ReflectionUtils.getField(coordinatorService, "orphanSlotReconcileScheduler")
+                .map(ScheduledExecutorService.class::cast)
+                .ifPresent(this::shutdownScheduler);
     }
 
     private void shutdownScheduler(ScheduledExecutorService scheduler) {

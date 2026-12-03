@@ -1541,6 +1541,10 @@ public class JobMaster {
                         });
     }
 
+    public boolean isCheckpointDisabled() {
+        return jobCheckpointConfig != null && !jobCheckpointConfig.isCheckpointEnable();
+    }
+
     /** Execute savePoint, which will cause the job to end. */
     public CompletableFuture<Boolean> savePoint() {
         LOGGER.info(
@@ -1784,6 +1788,11 @@ public class JobMaster {
                         updated.put(taskGroupLocation, slotProfile);
                         return updated;
                     });
+            if (physicalPlan != null) {
+                physicalPlan
+                        .getPreApplyResourceFutures()
+                        .put(taskGroupLocation, CompletableFuture.completedFuture(slotProfile));
+            }
         } catch (Exception e) {
             LOGGER.warning(
                     String.format(

@@ -145,7 +145,7 @@ components:
             $ref: '#/components/schemas/WorkerResourceDiagnostic'
     WorkerResourceDiagnostic:
       type: object
-      required: [address, tags, totalSlots, freeSlots, usedSlots, dynamicSlot, runningJobIds]
+      required: [address, tags, totalSlots, freeSlots, usedSlots, dynamicSlot, runningJobIds, jobSlotCounts]
       properties:
         address:
           type: string
@@ -188,3 +188,9 @@ components:
           items:
             type: integer
             format: int64
+        jobSlotCounts:
+          type: object
+          description: Assigned slot count per owning job ID (string key to preserve 64-bit precision in JSON clients).
+          additionalProperties:
+            type: integer
+            format: int32

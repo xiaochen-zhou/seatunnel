@@ -105,6 +105,7 @@ public class PendingDiagnosticsCollectorTest {
         Assertions.assertEquals(25.0, dynamic.getCpuUsage());
         Assertions.assertEquals(60.0, dynamic.getMemUsage());
         Assertions.assertEquals(Collections.singletonList(100L), dynamic.getRunningJobIds());
+        Assertions.assertEquals(Collections.singletonMap("100", 1), dynamic.getJobSlotCounts());
 
         WorkerResourceDiagnostic fixed = snapshot.getWorkers().get(1);
         Assertions.assertEquals(fixedAddress.toString(), fixed.getAddress());
@@ -113,6 +114,11 @@ public class PendingDiagnosticsCollectorTest {
         Assertions.assertEquals(5, fixed.getTotalSlots());
         Assertions.assertEquals(2, fixed.getFreeSlots());
         Assertions.assertEquals(Arrays.asList(200L, 300L), fixed.getRunningJobIds());
+        Assertions.assertEquals(
+                Arrays.asList("200", "300"),
+                new java.util.ArrayList<>(fixed.getJobSlotCounts().keySet()));
+        Assertions.assertEquals(2, fixed.getJobSlotCounts().get("200"));
+        Assertions.assertEquals(1, fixed.getJobSlotCounts().get("300"));
     }
 
     @Test
@@ -147,6 +153,7 @@ public class PendingDiagnosticsCollectorTest {
         Assertions.assertNull(diagnostic.getAvailableHeapMemoryBytes());
         Assertions.assertEquals(Collections.emptyMap(), diagnostic.getTags());
         Assertions.assertEquals(Collections.emptyList(), diagnostic.getRunningJobIds());
+        Assertions.assertEquals(Collections.emptyMap(), diagnostic.getJobSlotCounts());
     }
 
     @Test
@@ -181,6 +188,8 @@ public class PendingDiagnosticsCollectorTest {
         Assertions.assertEquals(3, afterRelease.getTotalSlots());
         Assertions.assertEquals(2, afterRelease.getFreeSlots());
         Assertions.assertEquals(Collections.singletonList(100L), afterRelease.getRunningJobIds());
+        Assertions.assertEquals(
+                Collections.singletonMap("100", 1), afterRelease.getJobSlotCounts());
 
         released.assign(300L);
         worker.setAssignedSlots(new SlotProfile[] {retained, released});
@@ -194,6 +203,8 @@ public class PendingDiagnosticsCollectorTest {
         Assertions.assertEquals(3, afterReuse.getTotalSlots());
         Assertions.assertEquals(1, afterReuse.getFreeSlots());
         Assertions.assertEquals(Arrays.asList(100L, 300L), afterReuse.getRunningJobIds());
+        Assertions.assertEquals(1, afterReuse.getJobSlotCounts().get("100"));
+        Assertions.assertEquals(1, afterReuse.getJobSlotCounts().get("300"));
     }
 
     @Test

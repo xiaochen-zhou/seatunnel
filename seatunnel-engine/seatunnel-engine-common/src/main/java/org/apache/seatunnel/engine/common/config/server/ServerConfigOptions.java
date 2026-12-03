@@ -327,6 +327,34 @@ public class ServerConfigOptions {
                         .withDescription(
                                 "When the strategy is SLOT_RATIO, the system allocates tasks based on the slot usage ratio, with priority given to workers with low usage rates; When the strategy is SYSTEM_LOAD, the system allocates tasks based on server load, with priority given to workers with lower load.");
 
+        public static final Option<Boolean> ORPHAN_SLOT_RECLAIM_ENABLED =
+                Options.key("orphan-slot-reclaim-enabled")
+                        .booleanType()
+                        .defaultValue(true)
+                        .withDescription(
+                                "Whether the active master periodically reconciles worker assigned slots against master slot ownership and reclaims leaked orphan slots.");
+
+        public static final Option<Integer> ORPHAN_SLOT_RECLAIM_INTERVAL_SECONDS =
+                Options.key("orphan-slot-reclaim-interval-seconds")
+                        .intType()
+                        .defaultValue(60)
+                        .withDescription(
+                                "Interval in seconds between master-side orphan slot reconciliation scans.");
+
+        public static final Option<Integer> ORPHAN_SLOT_RECLAIM_GRACE_SECONDS =
+                Options.key("orphan-slot-reclaim-grace-seconds")
+                        .intType()
+                        .defaultValue(60)
+                        .withDescription(
+                                "Minimum continuous observation duration in seconds (across at least two scans) before an unowned worker slot is reclaimed as an orphan.");
+
+        public static final Option<Boolean> ORPHAN_SLOT_RECLAIM_DRY_RUN =
+                Options.key("orphan-slot-reclaim-dry-run")
+                        .booleanType()
+                        .defaultValue(false)
+                        .withDescription(
+                                "When true, log detected orphan slots without sending ReleaseSlotOperation to workers.");
+
         public static final Option<ScheduleStrategy> JOB_SCHEDULE_STRATEGY =
                 Options.key("job-schedule-strategy")
                         .enumType(ScheduleStrategy.class)

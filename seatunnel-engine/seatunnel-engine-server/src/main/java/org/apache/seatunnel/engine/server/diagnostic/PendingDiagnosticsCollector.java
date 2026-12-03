@@ -35,11 +35,11 @@ import com.hazelcast.cluster.Address;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -333,16 +333,39 @@ public final class PendingDiagnosticsCollector {
             diagnostic.setCpuUsage(systemLoadInfo.getCpuPercentage());
             diagnostic.setMemUsage(systemLoadInfo.getMemPercentage());
         }
-        List<Long> runningJobs =
-                workerProfile.getAssignedSlots() == null
-                        ? Collections.emptyList()
-                        : Arrays.stream(workerProfile.getAssignedSlots())
-                                .filter(slot -> slot != null && slot.getOwnerJobID() > 0)
-                                .map(SlotProfile::getOwnerJobID)
-                                .distinct()
-                                .sorted()
-                                .collect(Collectors.toList());
+        List<Long> runningJobs;
+        Map<String, Integer> jobSlotCounts;
+        if (workerProfile.getAssignedSlots() == null) {
+            runningJobs = Collections.emptyList();
+            jobSlotCounts = Collections.emptyMap();
+        } else {
+            Map<Long, Integer> countsByJobId = new HashMap<>();
+            for (SlotProfile slot : workerProfile.getAssignedSlots()) {
+                if (slot != null && slot.getOwnerJobID() > 0) {
+                    countsByJobId.merge(slot.getOwnerJobID(), 1, Integer::sum);
+                }
+            }
+            if (countsByJobId.isEmpty()) {
+                runningJobs = Collections.emptyList();
+                jobSlotCounts = Collections.emptyMap();
+            } else {
+                runningJobs = countsByJobId.keySet().stream().sorted().collect(Collectors.toList());
+                Map<String, Integer> orderedCounts = new LinkedHashMap<>();
+                countsByJobId.entrySet().stream()
+                        .sorted(
+                                Comparator.<Map.Entry<Long, Integer>>comparingInt(
+                                                Map.Entry::getValue)
+                                        .reversed()
+                                        .thenComparingLong(Map.Entry::getKey))
+                        .forEach(
+                                entry ->
+                                        orderedCounts.put(
+                                                String.valueOf(entry.getKey()), entry.getValue()));
+                jobSlotCounts = orderedCounts;
+            }
+        }
         diagnostic.setRunningJobIds(runningJobs);
+        diagnostic.setJobSlotCounts(jobSlotCounts);
         return diagnostic;
     }
 
