@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ObjectStreamClass;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -159,6 +160,63 @@ class PaimonSinkConfigDynamicWritePropsTest {
         Assertions.assertEquals("true", reloaded.options().get("commit.discard-duplicate-files"));
         mainSink.setLoadTable(null);
         Assertions.assertNull(mainSink.getLoadTable());
+    }
+
+    @Test
+    void testSerialVersionUidPreservedForMasterFailover() {
+        Assertions.assertEquals(
+                -7513742239747650324L,
+                ObjectStreamClass.lookup(PaimonSinkConfig.class).getSerialVersionUID());
+        Assertions.assertEquals(
+                6687226344309928727L,
+                ObjectStreamClass.lookup(PaimonConfig.class).getSerialVersionUID());
+    }
+
+    @Test
+    void testUnawareBucketAppendTableSkipsFullCompactionDeltaCommits(@TempDir Path tempDir) {
+        String warehouse = tempDir.toUri().toString();
+        TablePath tablePath = TablePath.of("test_db", "append_unaware_tbl");
+        TableSchema schema =
+                TableSchema.builder()
+                        .column(PhysicalColumn.of("id", BasicType.LONG_TYPE, 0L, false, null, ""))
+                        .column(PhysicalColumn.of("val", BasicType.STRING_TYPE, 0L, true, null, ""))
+                        .build();
+        CatalogTable catalogTable =
+                CatalogTable.of(
+                        TableIdentifier.of("paimon_catalog", "test_db", "append_unaware_tbl"),
+                        schema,
+                        new HashMap<>(),
+                        new ArrayList<>(),
+                        "append table");
+
+        Map<String, Object> createMap = new HashMap<>();
+        createMap.put("warehouse", warehouse);
+        createMap.put("database", "test_db");
+        createMap.put("table", "append_unaware_tbl");
+        createMap.put("paimon.table.write-props", Collections.singletonMap("bucket", "-1"));
+        try (PaimonCatalog catalog =
+                new PaimonCatalog("paimon_catalog", ReadonlyConfig.fromMap(createMap))) {
+            catalog.open();
+            catalog.createDatabase(tablePath, true);
+            catalog.createTable(tablePath, catalogTable, false);
+        }
+
+        Map<String, String> runtimeWriteProps = new HashMap<>();
+        runtimeWriteProps.put("bucket", "12");
+        runtimeWriteProps.put("full-compaction.delta-commits", "1");
+        runtimeWriteProps.put("commit.discard-duplicate-files", "true");
+
+        Map<String, Object> sinkMap = new HashMap<>();
+        sinkMap.put("warehouse", warehouse);
+        sinkMap.put("database", "test_db");
+        sinkMap.put("table", "append_unaware_tbl");
+        sinkMap.put("paimon.table.write-props", runtimeWriteProps);
+
+        PaimonSink sink = new PaimonSink(ReadonlyConfig.fromMap(sinkMap), catalogTable);
+        FileStoreTable loaded = (FileStoreTable) sink.getLoadTable();
+        Assertions.assertEquals(-1, loaded.coreOptions().bucket());
+        Assertions.assertNull(loaded.options().get("full-compaction.delta-commits"));
+        Assertions.assertEquals("true", loaded.options().get("commit.discard-duplicate-files"));
     }
 
     @Test

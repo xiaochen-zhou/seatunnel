@@ -25,6 +25,7 @@ import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnecto
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorException;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.table.FileStoreTable;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -41,6 +42,10 @@ import java.util.stream.Stream;
 @Getter
 @Slf4j
 public class PaimonSinkConfig extends PaimonConfig {
+
+    // Preserve JDK-computed serialVersionUID from before DYNAMIC_WRITE_PROP_KEYS was added,
+    // so Zeta master failover can deserialize in-flight Paimon jobs from IMAP_RUNNING_JOB_INFO.
+    private static final long serialVersionUID = -7513742239747650324L;
 
     private final SchemaSaveMode schemaSaveMode;
     private final DataSaveMode dataSaveMode;
@@ -139,6 +144,26 @@ public class PaimonSinkConfig extends PaimonConfig {
      */
     public Map<String, String> getDynamicWriteProps() {
         return filterDynamicWriteProps(this.writeProps);
+    }
+
+    /**
+     * Same as {@link #getDynamicWriteProps()}, while skipping options rejected by Paimon {@code
+     * SchemaValidation.validateBucket} on the loaded table (e.g. {@code
+     * full-compaction.delta-commits} on {@code bucket = -1} append-only tables).
+     */
+    public Map<String, String> getDynamicWriteProps(FileStoreTable table) {
+        Map<String, String> dynamic = filterDynamicWriteProps(this.writeProps);
+        if (dynamic.isEmpty() || table == null) {
+            return dynamic;
+        }
+        if (table.coreOptions().bucket() == -1
+                && table.schema().primaryKeys().isEmpty()
+                && dynamic.containsKey(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key())) {
+            Map<String, String> copy = new HashMap<>(dynamic);
+            copy.remove(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key());
+            return copy;
+        }
+        return dynamic;
     }
 
     static Map<String, String> filterDynamicWriteProps(Map<String, String> writeProps) {

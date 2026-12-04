@@ -280,7 +280,8 @@ public class PaimonSinkWriter
                 log.info("Re-switched to branch {} after reopening table", branchName);
             }
         }
-        Map<String, String> dynamicWriteProps = paimonSinkConfig.getDynamicWriteProps();
+        Map<String, String> dynamicWriteProps =
+                paimonSinkConfig.getDynamicWriteProps(this.paimonTable);
         if (!dynamicWriteProps.isEmpty()) {
             log.info(
                     "Re-apply runtime write properties {} to paimon table {} after schema change.",

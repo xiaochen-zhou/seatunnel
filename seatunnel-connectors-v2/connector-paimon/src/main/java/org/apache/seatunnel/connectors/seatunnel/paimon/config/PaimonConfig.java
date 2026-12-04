@@ -43,6 +43,8 @@ import static java.util.stream.Collectors.toList;
 @Getter
 public class PaimonConfig implements Serializable {
 
+    private static final long serialVersionUID = 6687226344309928727L;
+
     protected String catalogName;
     protected PaimonCatalogEnum catalogType;
     protected String catalogUri;
