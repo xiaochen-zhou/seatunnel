@@ -122,6 +122,10 @@ public class PaimonSinkConfig extends PaimonConfig {
                                     CoreOptions.COMPACTION_OPTIMIZATION_INTERVAL.key(),
                                     CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key(),
                                     CoreOptions.COMMIT_FORCE_COMPACT.key(),
+                                    // Backported in paimon-bundle 1.1.1-ly.1 (upstream PR #6464);
+                                    // keep literal so connector compiles against upstream 1.1.1
+                                    // too.
+                                    "commit.discard-duplicate-files",
                                     CoreOptions.WRITE_ONLY.key(),
                                     CoreOptions.WRITE_BUFFER_SIZE.key(),
                                     CoreOptions.WRITE_BUFFER_SPILLABLE.key(),

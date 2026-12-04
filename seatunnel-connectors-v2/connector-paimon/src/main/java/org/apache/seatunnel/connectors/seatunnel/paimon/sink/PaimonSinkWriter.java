@@ -68,6 +68,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -278,6 +279,14 @@ public class PaimonSinkWriter
                 this.paimonTable = this.paimonTable.switchToBranch(branchName);
                 log.info("Re-switched to branch {} after reopening table", branchName);
             }
+        }
+        Map<String, String> dynamicWriteProps = paimonSinkConfig.getDynamicWriteProps();
+        if (!dynamicWriteProps.isEmpty()) {
+            log.info(
+                    "Re-apply runtime write properties {} to paimon table {} after schema change.",
+                    dynamicWriteProps,
+                    paimonTablePath);
+            this.paimonTable = (FileStoreTable) this.paimonTable.copy(dynamicWriteProps);
         }
         this.sinkPaimonTableSchema = this.paimonTable.schema();
         this.newTableWrite();

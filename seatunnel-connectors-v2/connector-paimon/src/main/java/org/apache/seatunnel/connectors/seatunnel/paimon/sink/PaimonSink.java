@@ -111,14 +111,6 @@ public class PaimonSink
                 return;
             }
             this.paimonTable = (FileStoreTable) paimonCatalog.getPaimonTable(tablePath);
-            Map<String, String> dynamicWriteProps = paimonSinkConfig.getDynamicWriteProps();
-            if (!dynamicWriteProps.isEmpty()) {
-                log.info(
-                        "Apply runtime write properties {} to paimon table {}.",
-                        dynamicWriteProps,
-                        tablePath);
-                this.paimonTable = (FileStoreTable) this.paimonTable.copy(dynamicWriteProps);
-            }
             String branchName = paimonSinkConfig.getBranch();
             if (StringUtils.isNotEmpty(branchName)) {
                 BranchManager branchManager = paimonTable.branchManager();
@@ -130,6 +122,14 @@ public class PaimonSink
                     this.paimonTable = paimonTable.switchToBranch(branchName);
                     log.info("Switch to branch {}", branchName);
                 }
+            }
+            Map<String, String> dynamicWriteProps = paimonSinkConfig.getDynamicWriteProps();
+            if (!dynamicWriteProps.isEmpty()) {
+                log.info(
+                        "Apply runtime write properties {} to paimon table {}.",
+                        dynamicWriteProps,
+                        tablePath);
+                this.paimonTable = (FileStoreTable) this.paimonTable.copy(dynamicWriteProps);
             }
         }
     }
@@ -211,6 +211,10 @@ public class PaimonSink
 
     @Override
     public void setLoadTable(Table table) {
+        if (table == null) {
+            this.paimonTable = null;
+            return;
+        }
         Map<String, String> dynamicWriteProps = paimonSinkConfig.getDynamicWriteProps();
         if (!dynamicWriteProps.isEmpty()) {
             log.info(
