@@ -29,6 +29,7 @@ import org.apache.seatunnel.engine.core.job.RestoreMode;
 import org.apache.seatunnel.engine.serializer.protobuf.ProtoStuffSerializer;
 import org.apache.seatunnel.engine.server.AbstractSeaTunnelServerTest;
 import org.apache.seatunnel.engine.server.checkpoint.monitor.CheckpointMonitorService;
+import org.apache.seatunnel.engine.server.checkpoint.operation.CheckpointFinishedOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.NotifyTaskRestoreOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.TaskAcknowledgeOperation;
 import org.apache.seatunnel.engine.server.common.SeaTunnelEngineContext;
@@ -1600,6 +1601,182 @@ public class CheckpointCoordinatorTest
         } finally {
             executorService.shutdownNow();
         }
+    }
+
+    @Test
+    void testNotifyCheckpointCompletedNotifiesNonStartingBeforeStartingSubtasks() throws Exception {
+        ExecutorService executorService = Executors.newCachedThreadPool();
+        try {
+            TaskLocation enumeratorTask = new TaskLocation(new TaskGroupLocation(1L, 1, 1L), 1L, 0);
+            TaskLocation committerTask = new TaskLocation(new TaskGroupLocation(1L, 1, 2L), 2L, 0);
+            TaskLocation workerTask = new TaskLocation(new TaskGroupLocation(1L, 1, 3L), 3L, 0);
+            Set<TaskLocation> pipelineSubtasks =
+                    new HashSet<>(Arrays.asList(enumeratorTask, committerTask, workerTask));
+            CheckpointPlan plan =
+                    CheckpointPlan.builder()
+                            .pipelineId(1)
+                            .pipelineSubtasks(pipelineSubtasks)
+                            .startingSubtasks(Collections.singleton(enumeratorTask))
+                            .build();
+
+            InvocationFuture<Object> committerFuture = newRealInvocationFuture();
+            InvocationFuture<Object> workerFuture = newRealInvocationFuture();
+            workerFuture.complete(null);
+            InvocationFuture<Object> enumeratorFuture = newRealInvocationFuture();
+            enumeratorFuture.complete(null);
+
+            List<TaskLocation> dispatchedOrder = Collections.synchronizedList(new ArrayList<>());
+            CountDownLatch committerDispatched = new CountDownLatch(1);
+            CheckpointManager mockManager = Mockito.mock(CheckpointManager.class);
+            Mockito.doAnswer(
+                            invocation -> {
+                                TaskOperation op = invocation.getArgument(0);
+                                Assertions.assertInstanceOf(CheckpointFinishedOperation.class, op);
+                                TaskLocation loc = op.getTaskLocation();
+                                dispatchedOrder.add(loc);
+                                if (loc.equals(committerTask)) {
+                                    committerDispatched.countDown();
+                                    return committerFuture;
+                                }
+                                if (loc.equals(workerTask)) {
+                                    return workerFuture;
+                                }
+                                return enumeratorFuture;
+                            })
+                    .when(mockManager)
+                    .sendOperationToMemberNode(Mockito.any(TaskOperation.class));
+
+            CheckpointConfig checkpointConfig = new CheckpointConfig();
+            checkpointConfig.setStorage(new CheckpointStorageConfig());
+            @SuppressWarnings("unchecked")
+            IMap<Object, Object> mockIMap = Mockito.mock(IMap.class);
+            CheckpointCoordinator coordinator =
+                    new CheckpointCoordinator(
+                            mockManager,
+                            Mockito.mock(CheckpointStorage.class),
+                            checkpointConfig,
+                            1L,
+                            plan,
+                            Mockito.mock(CheckpointIDCounter.class),
+                            null,
+                            executorService,
+                            mockIMap,
+                            false,
+                            null);
+
+            CompletedCheckpoint completedCheckpoint = Mockito.mock(CompletedCheckpoint.class);
+            Mockito.when(completedCheckpoint.getJobId()).thenReturn(1L);
+            Mockito.when(completedCheckpoint.getPipelineId()).thenReturn(1);
+            Mockito.when(completedCheckpoint.getCheckpointId()).thenReturn(1L);
+            Mockito.when(completedCheckpoint.getCheckpointType())
+                    .thenReturn(CheckpointType.CHECKPOINT_TYPE);
+
+            java.util.concurrent.Future<Boolean> notifyFuture =
+                    executorService.submit(() -> coordinator.notifyCompleted(completedCheckpoint));
+
+            Assertions.assertTrue(
+                    committerDispatched.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            Thread.sleep(50);
+            Assertions.assertFalse(
+                    dispatchedOrder.contains(enumeratorTask),
+                    "Starting enumerator task must not be notified before committer finishes");
+
+            committerFuture.complete(null);
+            Assertions.assertTrue(notifyFuture.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            Assertions.assertEquals(3, dispatchedOrder.size());
+            Assertions.assertEquals(
+                    enumeratorTask,
+                    dispatchedOrder.get(2),
+                    "Starting enumerator task must be notified strictly after non-starting tasks");
+        } finally {
+            executorService.shutdownNow();
+        }
+    }
+
+    @Test
+    void testNotifyCheckpointCompletedSkipsStartingSubtasksWhenCommitterFails() throws Exception {
+        ExecutorService executorService = Executors.newCachedThreadPool();
+        try {
+            TaskLocation enumeratorTask = new TaskLocation(new TaskGroupLocation(1L, 1, 1L), 1L, 0);
+            TaskLocation committerTask = new TaskLocation(new TaskGroupLocation(1L, 1, 2L), 2L, 0);
+            Set<TaskLocation> pipelineSubtasks =
+                    new HashSet<>(Arrays.asList(enumeratorTask, committerTask));
+            CheckpointPlan plan =
+                    CheckpointPlan.builder()
+                            .pipelineId(1)
+                            .pipelineSubtasks(pipelineSubtasks)
+                            .startingSubtasks(Collections.singleton(enumeratorTask))
+                            .build();
+
+            InvocationFuture<Object> failedCommitterFuture = newRealInvocationFuture();
+            failedCommitterFuture.completeExceptionally(new RuntimeException("commit failed"));
+
+            List<TaskLocation> dispatched = Collections.synchronizedList(new ArrayList<>());
+            CheckpointManager mockManager = Mockito.mock(CheckpointManager.class);
+            Mockito.doAnswer(
+                            invocation -> {
+                                TaskOperation op = invocation.getArgument(0);
+                                dispatched.add(op.getTaskLocation());
+                                return failedCommitterFuture;
+                            })
+                    .when(mockManager)
+                    .sendOperationToMemberNode(Mockito.any(TaskOperation.class));
+
+            CheckpointConfig checkpointConfig = new CheckpointConfig();
+            checkpointConfig.setStorage(new CheckpointStorageConfig());
+            @SuppressWarnings("unchecked")
+            IMap<Object, Object> mockIMap = Mockito.mock(IMap.class);
+            CheckpointCoordinator coordinator =
+                    new CheckpointCoordinator(
+                            mockManager,
+                            Mockito.mock(CheckpointStorage.class),
+                            checkpointConfig,
+                            1L,
+                            plan,
+                            Mockito.mock(CheckpointIDCounter.class),
+                            null,
+                            executorService,
+                            mockIMap,
+                            false,
+                            null);
+
+            CompletedCheckpoint completedCheckpoint = Mockito.mock(CompletedCheckpoint.class);
+            Mockito.when(completedCheckpoint.getJobId()).thenReturn(1L);
+            Mockito.when(completedCheckpoint.getPipelineId()).thenReturn(1);
+            Mockito.when(completedCheckpoint.getCheckpointId()).thenReturn(1L);
+            Mockito.when(completedCheckpoint.getCheckpointType())
+                    .thenReturn(CheckpointType.CHECKPOINT_TYPE);
+
+            Assertions.assertFalse(coordinator.notifyCompleted(completedCheckpoint));
+            Assertions.assertEquals(
+                    Collections.singletonList(committerTask),
+                    dispatched,
+                    "Enumerator must not be notified when committer fails");
+        } finally {
+            executorService.shutdownNow();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static InvocationFuture<Object> newRealInvocationFuture() throws Exception {
+        Class<?> invocationClass =
+                Class.forName("com.hazelcast.spi.impl.operationservice.impl.Invocation");
+        Class<?> contextClass =
+                Class.forName("com.hazelcast.spi.impl.operationservice.impl.Invocation$Context");
+        Object mockContext = Mockito.mock(contextClass);
+        java.lang.reflect.Field loggerField = contextClass.getDeclaredField("logger");
+        loggerField.setAccessible(true);
+        loggerField.set(mockContext, Mockito.mock(com.hazelcast.logging.ILogger.class));
+
+        Object mockInvocation = Mockito.mock(invocationClass);
+        java.lang.reflect.Field contextField = invocationClass.getDeclaredField("context");
+        contextField.setAccessible(true);
+        contextField.set(mockInvocation, mockContext);
+
+        java.lang.reflect.Constructor<InvocationFuture> ctor =
+                InvocationFuture.class.getDeclaredConstructor(invocationClass, boolean.class);
+        ctor.setAccessible(true);
+        return ctor.newInstance(mockInvocation, false);
     }
 
     @SuppressWarnings("unchecked")

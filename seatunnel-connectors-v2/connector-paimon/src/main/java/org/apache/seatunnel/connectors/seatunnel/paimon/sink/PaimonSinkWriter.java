@@ -49,23 +49,28 @@ import org.apache.seatunnel.connectors.seatunnel.paimon.sink.state.PaimonSinkSta
 import org.apache.seatunnel.connectors.seatunnel.paimon.utils.RowConverter;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableWrite;
 import org.apache.paimon.utils.BranchManager;
+import org.apache.paimon.utils.SnapshotManager;
 
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -118,6 +123,16 @@ public class PaimonSinkWriter
 
     private final Set<PaimonBucketAssigner> bucketAssigners = new HashSet<>();
 
+    private long syncedSnapshotId;
+
+    private boolean hasUncommittedWrites;
+
+    private int tableWriteReopenCount;
+
+    private final Map<Long, Long> localAppendRowsByCheckpoint = new HashMap<>();
+
+    private final Map<Long, Boolean> localCompactByCheckpoint = new HashMap<>();
+
     public PaimonSinkWriter(
             Context context,
             ReadonlyConfig readonlyConfig,
@@ -155,6 +170,7 @@ public class PaimonSinkWriter
         this.ioManager =
                 (IOManagerImpl)
                         IOManager.create(splitPaths(paimonSinkConfig.getChangelogTmpPath()));
+        PaimonSecurityContext.shouldEnableKerberos(paimonHadoopConfiguration);
         this.newTableWrite();
         BucketMode bucketMode = this.paimonTable.bucketMode();
         // https://paimon.apache.org/docs/master/primary-key-table/data-distribution/#dynamic-bucket
@@ -176,7 +192,6 @@ public class PaimonSinkWriter
         if (dynamicBucket) {
             paimonBucketAssignerFactory.init(paimonTablePath, paimonFileStoretable, parallelism);
         }
-        PaimonSecurityContext.shouldEnableKerberos(paimonHadoopConfiguration);
     }
 
     public PaimonSinkWriter(
@@ -220,6 +235,9 @@ public class PaimonSinkWriter
         try {
             PaimonSecurityContext.runSecured(
                     () -> {
+                        if (!hasUncommittedWrites && shouldTrackCrossSubtaskCommits()) {
+                            reopenTableWriteIfOtherSubtaskCommitted();
+                        }
                         if (dynamicBucket) {
                             // The result of calculating the remainder of the parallelism using the
                             // hash code of the primary key must be consistent with the task
@@ -238,6 +256,7 @@ public class PaimonSinkWriter
                         } else {
                             tableWrite.write(rowData);
                         }
+                        hasUncommittedWrites = true;
                         return null;
                     });
         } catch (Exception e) {
@@ -297,6 +316,150 @@ public class PaimonSinkWriter
         TableWrite oldTableWrite = this.tableWrite;
         tableWriteClose(oldTableWrite);
         this.tableWrite = this.paimonTable.newWrite(commitUser).withIOManager(ioManager);
+        this.hasUncommittedWrites = false;
+        this.localAppendRowsByCheckpoint.clear();
+        this.localCompactByCheckpoint.clear();
+        this.syncedSnapshotId = resolveLatestSnapshotId();
+    }
+
+    private void reopenTableWriteForNewSnapshots(long observedLatestSnapshotId) {
+        TableWrite oldTableWrite = this.tableWrite;
+        tableWriteClose(oldTableWrite);
+        this.tableWrite = this.paimonTable.newWrite(commitUser).withIOManager(ioManager);
+        this.hasUncommittedWrites = false;
+        this.localAppendRowsByCheckpoint.clear();
+        this.localCompactByCheckpoint.clear();
+        this.syncedSnapshotId = observedLatestSnapshotId;
+        this.tableWriteReopenCount++;
+    }
+
+    private boolean shouldTrackCrossSubtaskCommits() {
+        return parallelism > 1
+                && jobContext != null
+                && JobMode.STREAMING.equals(jobContext.getJobMode())
+                && !paimonTable.primaryKeys().isEmpty()
+                && paimonTable.coreOptions().sequenceField().isEmpty();
+    }
+
+    private long resolveLatestSnapshotId() {
+        if (!shouldTrackCrossSubtaskCommits()) {
+            return 0L;
+        }
+        try {
+            return PaimonSecurityContext.runSecured(
+                    () -> {
+                        Long latestId = this.paimonTable.snapshotManager().latestSnapshotId();
+                        return latestId == null ? 0L : latestId;
+                    });
+        } catch (Exception e) {
+            log.warn(
+                    "Failed to resolve latest snapshot id for table {} on subtask {}; defaulting to 0.",
+                    paimonTablePath,
+                    taskIndex,
+                    e);
+            return 0L;
+        }
+    }
+
+    private void recordLocalPreparedCommit(
+            long checkpointId, List<CommitMessage> fileCommittables) {
+        long localAppendRows = 0L;
+        boolean localHasCompact = false;
+        for (CommitMessage message : fileCommittables) {
+            if (message instanceof CommitMessageImpl) {
+                CommitMessageImpl impl = (CommitMessageImpl) message;
+                for (DataFileMeta file : impl.newFilesIncrement().newFiles()) {
+                    localAppendRows += file.rowCount();
+                }
+                if (!impl.compactIncrement().compactBefore().isEmpty()
+                        || !impl.compactIncrement().compactAfter().isEmpty()) {
+                    localHasCompact = true;
+                }
+            }
+        }
+        if (localAppendRows > 0L) {
+            localAppendRowsByCheckpoint.put(checkpointId, localAppendRows);
+        }
+        if (localHasCompact) {
+            localCompactByCheckpoint.put(checkpointId, Boolean.TRUE);
+        }
+    }
+
+    /**
+     * Without bucket-level shuffle in Zeta, multiple subtasks write to the same Paimon bucket
+     * concurrently during CDC snapshot and each MergeTreeWriter keeps an independent sequence
+     * counter initialized from the snapshot visible when it opened. Reopen the local TableWrite
+     * before the first record of a new checkpoint whenever another subtask or external job has
+     * committed new snapshots, so subsequent incremental updates receive strictly higher
+     * _SEQUENCE_NUMBER values than all committed snapshot rows.
+     */
+    private void reopenTableWriteIfOtherSubtaskCommitted() {
+        SnapshotManager snapshotManager = this.paimonTable.snapshotManager();
+        Long latestId = snapshotManager.latestSnapshotId();
+        if (latestId == null || latestId <= syncedSnapshotId) {
+            return;
+        }
+        Long earliestId = snapshotManager.earliestSnapshotId();
+        boolean needsReopen = false;
+        long maxObservedLocalCommitId = Long.MIN_VALUE;
+        if (earliestId == null || earliestId > syncedSnapshotId + 1) {
+            needsReopen = true;
+        } else {
+            for (long id = syncedSnapshotId + 1; id <= latestId; id++) {
+                Snapshot snapshot;
+                try {
+                    snapshot = snapshotManager.snapshot(id);
+                } catch (Exception e) {
+                    needsReopen = true;
+                    break;
+                }
+                if (!Objects.equals(commitUser, snapshot.commitUser())) {
+                    needsReopen = true;
+                    break;
+                }
+                long cpId = snapshot.commitIdentifier();
+                maxObservedLocalCommitId = Math.max(maxObservedLocalCommitId, cpId);
+                Snapshot.CommitKind kind = snapshot.commitKind();
+                if (kind == Snapshot.CommitKind.APPEND) {
+                    Long deltaRecordCount = snapshot.deltaRecordCount();
+                    long localRows = localAppendRowsByCheckpoint.getOrDefault(cpId, 0L);
+                    if (deltaRecordCount == null || deltaRecordCount > localRows) {
+                        needsReopen = true;
+                        break;
+                    }
+                } else if (kind == Snapshot.CommitKind.COMPACT) {
+                    boolean localCompact = localCompactByCheckpoint.getOrDefault(cpId, false);
+                    if (!localCompact) {
+                        needsReopen = true;
+                        break;
+                    }
+                } else if (kind == Snapshot.CommitKind.OVERWRITE) {
+                    needsReopen = true;
+                    break;
+                }
+            }
+        }
+        if (needsReopen) {
+            log.info(
+                    "Subtask {} reopening Paimon TableWrite for {} after observing cross-subtask/external snapshot (syncedSnapshotId={} -> latestSnapshotId={}).",
+                    taskIndex,
+                    paimonTablePath,
+                    syncedSnapshotId,
+                    latestId);
+            reopenTableWriteForNewSnapshots(latestId);
+        } else {
+            syncedSnapshotId = latestId;
+            if (maxObservedLocalCommitId != Long.MIN_VALUE) {
+                long cutoff = maxObservedLocalCommitId;
+                localAppendRowsByCheckpoint.keySet().removeIf(cp -> cp <= cutoff);
+                localCompactByCheckpoint.keySet().removeIf(cp -> cp <= cutoff);
+            }
+        }
+    }
+
+    @VisibleForTesting
+    int getTableWriteReopenCount() {
+        return tableWriteReopenCount;
     }
 
     @Override
@@ -309,6 +472,10 @@ public class PaimonSinkWriter
         try {
             List<CommitMessage> fileCommittables =
                     ((StreamTableWrite) tableWrite).prepareCommit(waitCompaction(), checkpointId);
+            if (shouldTrackCrossSubtaskCommits()) {
+                recordLocalPreparedCommit(checkpointId, fileCommittables);
+            }
+            hasUncommittedWrites = false;
             if (!bucketAssigners.isEmpty()) {
                 List<PaimonBucketAssigner> assigners = new ArrayList<>(bucketAssigners);
                 bucketAssigners.clear();

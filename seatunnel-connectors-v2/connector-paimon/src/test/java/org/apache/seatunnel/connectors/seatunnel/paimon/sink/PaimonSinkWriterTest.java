@@ -29,17 +29,24 @@ import org.apache.seatunnel.api.table.catalog.TableIdentifier;
 import org.apache.seatunnel.api.table.catalog.TablePath;
 import org.apache.seatunnel.api.table.catalog.TableSchema;
 import org.apache.seatunnel.api.table.type.BasicType;
+import org.apache.seatunnel.api.table.type.RowKind;
 import org.apache.seatunnel.api.table.type.SeaTunnelRow;
 import org.apache.seatunnel.common.constants.JobMode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.catalog.PaimonCatalog;
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonHadoopConfiguration;
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonSinkConfig;
 import org.apache.seatunnel.connectors.seatunnel.paimon.sink.bucket.PaimonBucketAssignerFactory;
+import org.apache.seatunnel.connectors.seatunnel.paimon.sink.commit.PaimonAggregatedCommitInfo;
+import org.apache.seatunnel.connectors.seatunnel.paimon.sink.commit.PaimonAggregatedCommitter;
 import org.apache.seatunnel.connectors.seatunnel.paimon.sink.commit.PaimonCommitInfo;
 import org.apache.seatunnel.connectors.seatunnel.paimon.sink.state.PaimonSinkState;
 
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableRead;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -247,6 +254,243 @@ class PaimonSinkWriterTest {
         } finally {
             writer.close();
         }
+    }
+
+    @Test
+    void testReopenTableWriteAfterCrossSubtaskSnapshotPreventsSequenceInversion() throws Exception {
+        String tableName = "test_seq_inversion_fix";
+        Map<String, String> writeProps = new HashMap<>();
+        writeProps.put("bucket", "1");
+        writeProps.put("write-only", "false");
+        writeProps.put("full-compaction.delta-commits", "1");
+        TestTableFixture fixture = createCustomTable(tableName, writeProps, Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        PaimonAggregatedCommitter committer =
+                new PaimonAggregatedCommitter(fixture.table, new PaimonHadoopConfiguration());
+        PaimonSinkWriter writer0 = createWriter(0, 2, fixture, commitUser, Collections.emptyList());
+        PaimonSinkWriter writer1 = createWriter(1, 2, fixture, commitUser, Collections.emptyList());
+        try {
+            // Checkpoint 1 (multi-subtask snapshot into the same bucket 0):
+            // subtask 0 exports only 1 row (seq 0), subtask 1 exports 20 rows (seq 0..19)
+            writer0.write(new SeaTunnelRow(new Object[] {1L, "snap-0"}));
+            for (long id = 2L; id <= 21L; id++) {
+                writer1.write(new SeaTunnelRow(new Object[] {id, id == 21L ? "21" : "snap-1"}));
+            }
+            PaimonCommitInfo ci0 = writer0.prepareCommit(1L).get();
+            PaimonCommitInfo ci1 = writer1.prepareCommit(1L).get();
+            PaimonAggregatedCommitInfo agg1 = committer.combine(java.util.Arrays.asList(ci0, ci1));
+            committer.commit(Collections.singletonList(agg1));
+
+            // Checkpoint 2 (CDC incremental on subtask 0 only):
+            // Without reopening TableWrite, subtask 0 would emit seq 1 < 19 and lose to stale "21".
+            SeaTunnelRow updateRow = new SeaTunnelRow(new Object[] {21L, "00"});
+            updateRow.setRowKind(RowKind.UPDATE_AFTER);
+            writer0.write(updateRow);
+            assertEquals(
+                    1,
+                    writer0.getTableWriteReopenCount(),
+                    "Subtask 0 must reopen TableWrite once after observing subtask 1's snapshot commit");
+
+            PaimonCommitInfo ci2 = writer0.prepareCommit(2L).get();
+            committer.commit(
+                    Collections.singletonList(committer.combine(Collections.singletonList(ci2))));
+
+            Map<Long, String> afterCp2 = readTableRows(fixture.table);
+            assertEquals(21, afterCp2.size());
+            assertEquals(
+                    "00",
+                    afterCp2.get(21L),
+                    "Incremental update on subtask 0 must override subtask 1's snapshot value");
+
+            // Checkpoint 3 & 4 (steady-state single-writer incremental with full-compaction=1):
+            // Must NOT reopen again even when subtask 0 produces its own COMPACT snapshots.
+            SeaTunnelRow updateRow2 = new SeaTunnelRow(new Object[] {21L, "01"});
+            updateRow2.setRowKind(RowKind.UPDATE_AFTER);
+            writer0.write(updateRow2);
+            assertEquals(
+                    1,
+                    writer0.getTableWriteReopenCount(),
+                    "Steady-state single-writer incremental must not trigger redundant TableWrite reopens");
+            PaimonCommitInfo ci3 = writer0.prepareCommit(3L).get();
+            committer.commit(
+                    Collections.singletonList(committer.combine(Collections.singletonList(ci3))));
+
+            SeaTunnelRow deleteRow = new SeaTunnelRow(new Object[] {2L, "snap-1"});
+            deleteRow.setRowKind(RowKind.DELETE);
+            writer0.write(deleteRow);
+            assertEquals(
+                    1,
+                    writer0.getTableWriteReopenCount(),
+                    "Steady-state single-writer DELETE must not trigger redundant TableWrite reopens");
+            PaimonCommitInfo ci4 = writer0.prepareCommit(4L).get();
+            committer.commit(
+                    Collections.singletonList(committer.combine(Collections.singletonList(ci4))));
+
+            Map<Long, String> afterCp4 = readTableRows(fixture.table);
+            assertEquals(20, afterCp4.size());
+            assertEquals("01", afterCp4.get(21L));
+            assertFalse(afterCp4.containsKey(2L));
+        } finally {
+            writer0.close();
+            writer1.close();
+            committer.close();
+        }
+    }
+
+    @Test
+    void testUncommittedCheckpointDoesNotBlockOrReopen() throws Exception {
+        String tableName = "test_uncommitted_cp";
+        Map<String, String> writeProps = new HashMap<>();
+        writeProps.put("bucket", "1");
+        writeProps.put("write-only", "true");
+        TestTableFixture fixture = createCustomTable(tableName, writeProps, Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        PaimonAggregatedCommitter committer =
+                new PaimonAggregatedCommitter(fixture.table, new PaimonHadoopConfiguration());
+        PaimonSinkWriter writer0 = createWriter(0, 2, fixture, commitUser, Collections.emptyList());
+        try {
+            // CP 1 prepared but never committed (simulating aborted/failed CP or in-flight
+            // snapshot)
+            writer0.write(new SeaTunnelRow(new Object[] {1L, "v1"}));
+            writer0.prepareCommit(1L);
+
+            // CP 2 write must proceed immediately without blocking or reopening
+            writer0.write(new SeaTunnelRow(new Object[] {2L, "v2"}));
+            assertEquals(0, writer0.getTableWriteReopenCount());
+
+            PaimonCommitInfo ci2 = writer0.prepareCommit(2L).get();
+            committer.commit(
+                    Collections.singletonList(committer.combine(Collections.singletonList(ci2))));
+
+            Map<Long, String> rows = readTableRows(fixture.table);
+            assertEquals("v2", rows.get(2L));
+        } finally {
+            writer0.close();
+            committer.close();
+        }
+    }
+
+    @Test
+    void testSingleParallelismDoesNotTrackOrReopen() throws Exception {
+        String tableName = "test_single_parallelism";
+        Map<String, String> writeProps = new HashMap<>();
+        writeProps.put("bucket", "1");
+        writeProps.put("write-only", "true");
+        TestTableFixture fixture = createCustomTable(tableName, writeProps, Collections.emptyMap());
+
+        String commitUser = UUID.randomUUID().toString();
+        PaimonAggregatedCommitter committer =
+                new PaimonAggregatedCommitter(fixture.table, new PaimonHadoopConfiguration());
+        PaimonSinkWriter writer = createWriter(0, 1, fixture, commitUser, Collections.emptyList());
+        try {
+            writer.write(new SeaTunnelRow(new Object[] {1L, "v1"}));
+            PaimonCommitInfo ci1 = writer.prepareCommit(1L).get();
+            committer.commit(
+                    Collections.singletonList(committer.combine(Collections.singletonList(ci1))));
+
+            writer.write(new SeaTunnelRow(new Object[] {2L, "v2"}));
+            assertEquals(0, writer.getTableWriteReopenCount());
+        } finally {
+            writer.close();
+            committer.close();
+        }
+    }
+
+    private static final class TestTableFixture {
+        final ReadonlyConfig config;
+        final CatalogTable catalogTable;
+        final FileStoreTable table;
+
+        TestTableFixture(ReadonlyConfig config, CatalogTable catalogTable, FileStoreTable table) {
+            this.config = config;
+            this.catalogTable = catalogTable;
+            this.table = table;
+        }
+    }
+
+    private TestTableFixture createCustomTable(
+            String tableName,
+            Map<String, String> writeProps,
+            Map<String, String> extraTableOptions) {
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("warehouse", tempDir.toUri().toString());
+        properties.put("plugin_name", "Paimon");
+        properties.put("database", DATABASE_NAME);
+        properties.put("table", tableName);
+        Map<String, String> mergedProps = new HashMap<>(extraTableOptions);
+        mergedProps.putAll(writeProps);
+        properties.put("paimon.table.write-props", mergedProps);
+
+        ReadonlyConfig cfg = ReadonlyConfig.fromMap(properties);
+        TablePath path = TablePath.of(DATABASE_NAME, tableName);
+        CatalogTable ct =
+                CatalogTable.of(
+                        TableIdentifier.of(CATALOG_NAME, DATABASE_NAME, tableName),
+                        catalogTable.getTableSchema(),
+                        new HashMap<>(),
+                        new ArrayList<>(),
+                        "test table");
+        FileStoreTable table;
+        try (PaimonCatalog customCatalog = new PaimonCatalog(CATALOG_NAME, cfg)) {
+            customCatalog.open();
+            customCatalog.createTable(path, ct, false);
+            table = (FileStoreTable) customCatalog.getPaimonTable(path);
+        }
+        return new TestTableFixture(cfg, ct, table);
+    }
+
+    private Map<Long, String> readTableRows(FileStoreTable table) throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder();
+        TableRead tableRead = readBuilder.newRead();
+        Map<Long, String> result = new HashMap<>();
+        try (RecordReader<InternalRow> reader =
+                tableRead.createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> result.put(row.getLong(0), row.getString(1).toString()));
+        }
+        return result;
+    }
+
+    private PaimonSinkWriter createWriter(
+            int subtaskIndex,
+            int parallelism,
+            TestTableFixture fixture,
+            String commitUser,
+            List<PaimonSinkState> states) {
+        SinkWriter.Context context =
+                new SinkWriter.Context() {
+                    @Override
+                    public int getIndexOfSubtask() {
+                        return subtaskIndex;
+                    }
+
+                    @Override
+                    public int getNumberOfParallelSubtasks() {
+                        return parallelism;
+                    }
+
+                    @Override
+                    public MetricsContext getMetricsContext() {
+                        return null;
+                    }
+
+                    @Override
+                    public EventListener getEventListener() {
+                        return null;
+                    }
+                };
+        return new PaimonSinkWriter(
+                context,
+                fixture.config,
+                fixture.catalogTable,
+                fixture.table,
+                commitUser,
+                states,
+                jobContext,
+                new PaimonSinkConfig(fixture.config),
+                new PaimonHadoopConfiguration(),
+                new PaimonBucketAssignerFactory());
     }
 
     private PaimonSinkWriter createWriter(

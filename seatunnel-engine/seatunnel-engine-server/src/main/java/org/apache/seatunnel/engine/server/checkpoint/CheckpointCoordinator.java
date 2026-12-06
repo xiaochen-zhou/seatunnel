@@ -1575,6 +1575,31 @@ public class CheckpointCoordinator {
         if (checkpoint.getCheckpointType().isSchemaChangeAfterCheckpoint()) {
             completeSchemaChangeAfterCheckpoint(checkpoint);
         }
+        Set<TaskLocation> startingSubtasks = plan.getStartingSubtasks();
+        if (startingSubtasks != null && !startingSubtasks.isEmpty()) {
+            InvocationFuture<?>[] nonStartingFutures =
+                    plan.getPipelineSubtasks().stream()
+                            .filter(taskLocation -> !startingSubtasks.contains(taskLocation))
+                            .map(
+                                    taskLocation ->
+                                            new CheckpointFinishedOperation(
+                                                    taskLocation,
+                                                    checkpoint.getCheckpointId(),
+                                                    true))
+                            .map(checkpointManager::sendOperationToMemberNode)
+                            .toArray(InvocationFuture[]::new);
+            if (nonStartingFutures.length > 0) {
+                CompletableFuture.allOf(nonStartingFutures).join();
+                return plan.getPipelineSubtasks().stream()
+                        .filter(startingSubtasks::contains)
+                        .map(
+                                taskLocation ->
+                                        new CheckpointFinishedOperation(
+                                                taskLocation, checkpoint.getCheckpointId(), true))
+                        .map(checkpointManager::sendOperationToMemberNode)
+                        .toArray(InvocationFuture[]::new);
+            }
+        }
         return plan.getPipelineSubtasks().stream()
                 .map(
                         taskLocation ->
