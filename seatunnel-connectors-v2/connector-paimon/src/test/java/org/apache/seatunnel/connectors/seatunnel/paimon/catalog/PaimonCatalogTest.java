@@ -33,17 +33,29 @@ import org.apache.seatunnel.api.table.type.MapType;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorErrorCode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorException;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -280,6 +292,159 @@ public class PaimonCatalogTest {
                 () ->
                         paimonCatalog.alterTable(
                                 identifier, Collections.singletonList(change), true));
+    }
+
+    @Test
+    public void truncateTableShouldClearDataViaOverwriteWithoutDroppingTable(@TempDir Path tempDir)
+            throws Exception {
+        String db = "truncate_db";
+        String tbl = "truncate_tbl";
+        TablePath tablePath = TablePath.of(db, tbl);
+        try (PaimonCatalog catalog = newLocalCatalog(tempDir, db, tbl)) {
+            catalog.open();
+            catalog.createDatabase(tablePath, false);
+            TableSchema schema =
+                    TableSchema.builder()
+                            .column(
+                                    PhysicalColumn.of(
+                                            "id",
+                                            BasicType.LONG_TYPE,
+                                            (Long) null,
+                                            false,
+                                            null,
+                                            null))
+                            .column(
+                                    PhysicalColumn.of(
+                                            "val",
+                                            BasicType.STRING_TYPE,
+                                            (Long) null,
+                                            true,
+                                            null,
+                                            null))
+                            .primaryKey(PrimaryKey.of("pk", Collections.singletonList("id")))
+                            .build();
+            CatalogTable catalogTable =
+                    CatalogTable.of(
+                            TableIdentifier.of(CATALOG_NAME, db, tbl),
+                            schema,
+                            new HashMap<>(),
+                            new ArrayList<>(),
+                            "truncate test");
+            catalog.createTable(tablePath, catalogTable, false);
+
+            // Evolve schema (schemaId: 0 -> 1) to verify truncate does not drop and recreate table
+            catalog.alterTable(
+                    Identifier.create(db, tbl),
+                    SchemaChange.addColumn("extra", DataTypes.STRING()),
+                    false);
+
+            FileStoreTable table = (FileStoreTable) catalog.getPaimonTable(tablePath);
+            Assertions.assertEquals(1L, table.schema().id());
+
+            writeBatchRows(
+                    table,
+                    Arrays.asList(
+                            GenericRow.of(
+                                    1L, BinaryString.fromString("a"), BinaryString.fromString("x")),
+                            GenericRow.of(
+                                    2L,
+                                    BinaryString.fromString("b"),
+                                    BinaryString.fromString("y"))));
+            table.createTag("v1", 1L);
+            Assertions.assertEquals(2, readTableRows(table).size());
+
+            catalog.truncateTable(tablePath, false);
+
+            FileStoreTable afterTruncate = (FileStoreTable) catalog.getPaimonTable(tablePath);
+            Assertions.assertEquals(1L, afterTruncate.schema().id());
+            Assertions.assertTrue(afterTruncate.tagManager().tagExists("v1"));
+            Snapshot latest = afterTruncate.snapshotManager().latestSnapshot();
+            Assertions.assertNotNull(latest);
+            Assertions.assertEquals(2L, latest.id());
+            Assertions.assertEquals(Snapshot.CommitKind.OVERWRITE, latest.commitKind());
+            Assertions.assertTrue(readTableRows(afterTruncate).isEmpty());
+
+            // Verify table remains writable after truncate
+            writeBatchRows(
+                    afterTruncate,
+                    Collections.singletonList(
+                            GenericRow.of(
+                                    3L,
+                                    BinaryString.fromString("c"),
+                                    BinaryString.fromString("z"))));
+            Map<Long, String> rowsAfterRewrite = readTableRows(afterTruncate);
+            Assertions.assertEquals(Collections.singletonMap(3L, "c"), rowsAfterRewrite);
+        }
+    }
+
+    @Test
+    public void truncateTableOnEmptyTableShouldSkipSnapshot(@TempDir Path tempDir) {
+        String db = "empty_truncate_db";
+        String tbl = "empty_truncate_tbl";
+        TablePath tablePath = TablePath.of(db, tbl);
+        try (PaimonCatalog catalog = newLocalCatalog(tempDir, db, tbl)) {
+            catalog.open();
+            catalog.createDatabase(tablePath, false);
+
+            TableSchema schema =
+                    TableSchema.builder()
+                            .column(
+                                    PhysicalColumn.of(
+                                            "id",
+                                            BasicType.LONG_TYPE,
+                                            (Long) null,
+                                            false,
+                                            null,
+                                            null))
+                            .primaryKey(PrimaryKey.of("pk", Collections.singletonList("id")))
+                            .build();
+            CatalogTable catalogTable =
+                    CatalogTable.of(
+                            TableIdentifier.of(CATALOG_NAME, db, tbl),
+                            schema,
+                            new HashMap<>(),
+                            new ArrayList<>(),
+                            "empty truncate test");
+            catalog.createTable(tablePath, catalogTable, false);
+
+            catalog.truncateTable(tablePath, false);
+            FileStoreTable table = (FileStoreTable) catalog.getPaimonTable(tablePath);
+            Assertions.assertNull(table.snapshotManager().latestSnapshotId());
+        }
+    }
+
+    private PaimonCatalog newLocalCatalog(Path tempDir, String db, String tbl) {
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("warehouse", tempDir.toUri().toString());
+        properties.put("plugin_name", "Paimon");
+        properties.put("database", db);
+        properties.put("table", tbl);
+        Map<String, String> writeProps = new HashMap<>();
+        writeProps.put("bucket", "1");
+        properties.put("paimon.table.write-props", writeProps);
+        return new PaimonCatalog(CATALOG_NAME, ReadonlyConfig.fromMap(properties));
+    }
+
+    private void writeBatchRows(FileStoreTable table, java.util.List<InternalRow> rows)
+            throws Exception {
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (InternalRow row : rows) {
+                write.write(row);
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private Map<Long, String> readTableRows(FileStoreTable table) throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder();
+        Map<Long, String> result = new HashMap<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> result.put(row.getLong(0), row.getString(1).toString()));
+        }
+        return result;
     }
 
     @AfterEach
