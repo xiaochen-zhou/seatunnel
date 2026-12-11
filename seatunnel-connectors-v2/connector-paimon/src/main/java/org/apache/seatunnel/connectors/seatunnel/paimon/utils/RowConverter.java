@@ -403,9 +403,9 @@ public class RowConverter {
         // (e.g. primary key columns placed first by another writing path). Align by field name
         // before converting, otherwise data would be written into wrong columns by position.
         if (!isPositionAligned(seaTunnelRowType, sinkFields)) {
-            SeaTunnelRowType alignedType = reorderRowType(seaTunnelRowType, sinkFields);
-            seaTunnelRow = reorderRow(seaTunnelRow, seaTunnelRowType, alignedType);
-            seaTunnelRowType = alignedType;
+            int[] sourceIndices = resolveSourceFieldIndices(seaTunnelRowType, sinkFields);
+            seaTunnelRow = reorderRow(seaTunnelRow, sourceIndices);
+            seaTunnelRowType = reorderRowType(seaTunnelRowType, sourceIndices);
         }
         BinaryRow binaryRow = new BinaryRow(sourceTotalFields);
         BinaryWriter binaryWriter = new BinaryRowWriter(binaryRow);
@@ -559,38 +559,73 @@ public class RowConverter {
     }
 
     /**
-     * Build an upstream row type whose field order follows the sink table fields, keeping the
+     * Resolve each sink field's index in {@code rowType} by field name. When any sink field does
+     * not exist in {@code rowType}, fail with {@code COMMON-30} at the first position whose name
+     * diverges instead of letting {@link SeaTunnelRowType#indexOf(String)} throw an unwrapped
+     * {@link IllegalArgumentException}.
+     */
+    private static int[] resolveSourceFieldIndices(
+            SeaTunnelRowType rowType, List<DataField> sinkFields) {
+        Map<String, Integer> sourceNameToIndex = new HashMap<>(rowType.getTotalFields() * 2);
+        for (int i = 0; i < rowType.getTotalFields(); i++) {
+            sourceNameToIndex.put(rowType.getFieldName(i), i);
+        }
+        int[] sourceIndices = new int[sinkFields.size()];
+        for (int i = 0; i < sinkFields.size(); i++) {
+            Integer idx = sourceNameToIndex.get(sinkFields.get(i).name());
+            if (idx == null) {
+                int mismatchIdx = firstNameMismatchIndex(rowType, sinkFields, i);
+                String sourceFieldName = rowType.getFieldName(mismatchIdx);
+                SeaTunnelDataType<?> sourceFieldType = rowType.getFieldType(mismatchIdx);
+                DataType exceptDataType =
+                        RowTypeConverter.reconvert(sourceFieldName, sourceFieldType);
+                DataField exceptDataField =
+                        new DataField(mismatchIdx, sourceFieldName, exceptDataType);
+                throw CommonError.writeRowErrorWithSchemaIncompatibleSchema(
+                        PaimonBaseOptions.CONNECTOR_IDENTITY,
+                        sourceFieldName + StringUtils.SPACE + sourceFieldType.getSqlType(),
+                        exceptDataField.asSQLString(),
+                        sinkFields.get(mismatchIdx).asSQLString());
+            }
+            sourceIndices[i] = idx;
+        }
+        return sourceIndices;
+    }
+
+    private static int firstNameMismatchIndex(
+            SeaTunnelRowType rowType, List<DataField> sinkFields, int fallbackIndex) {
+        for (int i = 0; i < sinkFields.size(); i++) {
+            if (!StringUtils.equals(rowType.getFieldName(i), sinkFields.get(i).name())) {
+                return i;
+            }
+        }
+        return fallbackIndex;
+    }
+
+    /**
+     * Build an upstream row type whose field order follows {@code sourceIndices}, keeping the
      * original upstream types so values are converted by source type.
      */
-    private static SeaTunnelRowType reorderRowType(
-            SeaTunnelRowType rowType, List<DataField> sinkFields) {
-        String[] names = new String[sinkFields.size()];
-        SeaTunnelDataType<?>[] types = new SeaTunnelDataType<?>[sinkFields.size()];
-        for (int i = 0; i < sinkFields.size(); i++) {
-            int idx = rowType.indexOf(sinkFields.get(i).name());
-            if (idx < 0) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "Paimon sink table field '%s' does not exist in the upstream schema [%s]."
-                                        + " Please check the sink table schema and the upstream data.",
-                                sinkFields.get(i).name(),
-                                String.join(", ", rowType.getFieldNames())));
-            }
+    private static SeaTunnelRowType reorderRowType(SeaTunnelRowType rowType, int[] sourceIndices) {
+        String[] names = new String[sourceIndices.length];
+        SeaTunnelDataType<?>[] types = new SeaTunnelDataType<?>[sourceIndices.length];
+        for (int i = 0; i < sourceIndices.length; i++) {
+            int idx = sourceIndices[i];
             names[i] = rowType.getFieldName(idx);
             types[i] = rowType.getFieldType(idx);
         }
         return new SeaTunnelRowType(names, types);
     }
 
-    /** Reorder the row values to follow the field order of {@code toType}. */
-    private static SeaTunnelRow reorderRow(
-            SeaTunnelRow row, SeaTunnelRowType fromType, SeaTunnelRowType toType) {
-        Object[] fields = new Object[toType.getTotalFields()];
-        for (int i = 0; i < toType.getTotalFields(); i++) {
-            fields[i] = row.getField(fromType.indexOf(toType.getFieldName(i)));
+    /** Reorder the row values according to {@code sourceIndices}, preserving rowKind & tableId. */
+    private static SeaTunnelRow reorderRow(SeaTunnelRow row, int[] sourceIndices) {
+        Object[] fields = new Object[sourceIndices.length];
+        for (int i = 0; i < sourceIndices.length; i++) {
+            fields[i] = row.getField(sourceIndices[i]);
         }
         SeaTunnelRow newRow = new SeaTunnelRow(fields);
         newRow.setRowKind(row.getRowKind());
+        newRow.setTableId(row.getTableId());
         return newRow;
     }
 

@@ -622,6 +622,66 @@ public class RowConverterTest {
         Assertions.assertEquals("world", nestedResult.getString(1).toString());
     }
 
+    @Test
+    public void seaTunnelToPaimonAlignsReorderedColumnsByFieldName() {
+        // Upstream appends derived partition column 'dt' at the end after newly added columns,
+        // while the existing Paimon table still has 'dt' before those newly added columns.
+        SeaTunnelRowType sourceType =
+                new SeaTunnelRowType(
+                        new String[] {"id", "ori_bank_req_date", "bank_code", "coop_acct_id", "dt"},
+                        new SeaTunnelDataType<?>[] {
+                            BasicType.LONG_TYPE,
+                            BasicType.STRING_TYPE,
+                            BasicType.STRING_TYPE,
+                            BasicType.LONG_TYPE,
+                            BasicType.STRING_TYPE
+                        });
+        RowType sinkRowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.BIGINT(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING(),
+                            DataTypes.BIGINT()
+                        },
+                        new String[] {
+                            "id", "dt", "ori_bank_req_date", "bank_code", "coop_acct_id"
+                        });
+
+        SeaTunnelRow sourceRow =
+                new SeaTunnelRow(new Object[] {1L, null, "FHB", 99L, "2026-05-25"});
+        sourceRow.setRowKind(org.apache.seatunnel.api.table.type.RowKind.UPDATE_AFTER);
+        sourceRow.setTableId("db.tbl");
+
+        InternalRow actual =
+                RowConverter.reconvert(sourceRow, sourceType, tableSchema(sinkRowType));
+
+        Assertions.assertEquals(org.apache.paimon.types.RowKind.UPDATE_AFTER, actual.getRowKind());
+        Assertions.assertEquals(1L, actual.getLong(0));
+        Assertions.assertEquals("2026-05-25", actual.getString(1).toString());
+        Assertions.assertTrue(actual.isNullAt(2));
+        Assertions.assertEquals("FHB", actual.getString(3).toString());
+        Assertions.assertEquals(99L, actual.getLong(4));
+    }
+
+    @Test
+    public void seaTunnelToPaimonRejectsMissingSinkFieldEvenWhenValuesAreNull() {
+        SeaTunnelRowType sourceType =
+                new SeaTunnelRowType(
+                        new String[] {"id", "col_a"},
+                        new SeaTunnelDataType<?>[] {BasicType.LONG_TYPE, BasicType.STRING_TYPE});
+        RowType sinkRowType =
+                RowType.of(
+                        new DataType[] {DataTypes.BIGINT(), DataTypes.STRING()},
+                        new String[] {"id", "col_b"});
+        SeaTunnelRow sourceRow = new SeaTunnelRow(new Object[] {1L, null});
+
+        Assertions.assertThrows(
+                SeaTunnelRuntimeException.class,
+                () -> RowConverter.reconvert(sourceRow, sourceType, tableSchema(sinkRowType)));
+    }
+
     private static SeaTunnelRowType nestedRowType(SeaTunnelDataType<?> buyerNameType) {
         SeaTunnelRowType buyerType =
                 new SeaTunnelRowType(
