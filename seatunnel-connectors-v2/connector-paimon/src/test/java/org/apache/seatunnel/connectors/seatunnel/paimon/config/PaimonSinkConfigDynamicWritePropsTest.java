@@ -46,36 +46,86 @@ import java.util.Map;
 class PaimonSinkConfigDynamicWritePropsTest {
 
     @Test
-    void testOnlyRuntimeTunableOptionsAreKept() {
+    void testBlacklistPassesThroughArbitraryDynamicOptionsAndSkipsImmutableOptions() {
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.containsAll(
+                        CoreOptions.IMMUTABLE_OPTIONS));
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.contains(CoreOptions.BUCKET.key()));
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.contains(CoreOptions.PATH.key()));
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.contains(
+                        CoreOptions.FILE_FORMAT.key()));
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.contains(
+                        CoreOptions.FILE_COMPRESSION.key()));
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.contains(
+                        CoreOptions.CHANGELOG_PRODUCER.key()));
+        Assertions.assertTrue(
+                PaimonSinkConfig.NON_DYNAMIC_WRITE_PROP_KEYS.contains(
+                        PaimonSinkOptions.CHANGELOG_TMP_PATH));
+
         Map<String, String> writeProps = new HashMap<>();
         writeProps.put(CoreOptions.NUM_SORTED_RUNS_COMPACTION_TRIGGER.key(), "32");
         writeProps.put(CoreOptions.NUM_SORTED_RUNS_STOP_TRIGGER.key(), "40");
         writeProps.put(CoreOptions.COMPACTION_MAX_SIZE_AMPLIFICATION_PERCENT.key(), "300");
+        writeProps.put(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "6");
         writeProps.put(CoreOptions.WRITE_BUFFER_SIZE.key(), "256mb");
         writeProps.put(CoreOptions.COMMIT_FORCE_COMPACT.key(), "false");
         writeProps.put("commit.discard-duplicate-files", "true");
+        // Snapshot & manifest & arbitrary N+1 dynamic options must pass through automatically
+        writeProps.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "1");
+        writeProps.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "1");
+        writeProps.put(CoreOptions.SNAPSHOT_TIME_RETAINED.key(), "30min");
+        writeProps.put(CoreOptions.SNAPSHOT_EXPIRE_LIMIT.key(), "20");
+        writeProps.put(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "15");
+        writeProps.put("custom.future.dynamic.option", "enabled");
 
-        // physical layout options must never be applied on an existing table
-        writeProps.put("bucket", "12");
-        writeProps.put("bucket-key", "id");
-        writeProps.put("partition", "dt");
-        writeProps.put("file.format", "parquet");
-        writeProps.put("primary-key", "id");
+        // Immutable / physical layout / connector-private options must be excluded
+        writeProps.put(CoreOptions.BUCKET.key(), "12");
+        writeProps.put(CoreOptions.BUCKET_KEY.key(), "id");
+        writeProps.put(CoreOptions.PARTITION.key(), "dt");
+        writeProps.put(CoreOptions.PRIMARY_KEY.key(), "id");
+        writeProps.put(CoreOptions.MERGE_ENGINE.key(), "first-row");
+        writeProps.put(CoreOptions.SEQUENCE_FIELD.key(), "ts");
+        writeProps.put(CoreOptions.PATH.key(), "/tmp/override");
+        writeProps.put(CoreOptions.FILE_FORMAT.key(), "parquet");
+        writeProps.put(CoreOptions.FILE_COMPRESSION.key(), "lz4");
+        writeProps.put(CoreOptions.CHANGELOG_PRODUCER.key(), "lookup");
+        writeProps.put(PaimonSinkOptions.CHANGELOG_TMP_PATH, "/tmp/changelog");
 
         Map<String, String> dynamic = PaimonSinkConfig.filterDynamicWriteProps(writeProps);
 
-        Assertions.assertEquals(6, dynamic.size());
-        Assertions.assertEquals("32", dynamic.get("num-sorted-run.compaction-trigger"));
-        Assertions.assertEquals("40", dynamic.get("num-sorted-run.stop-trigger"));
-        Assertions.assertEquals("300", dynamic.get("compaction.max-size-amplification-percent"));
-        Assertions.assertEquals("256mb", dynamic.get("write-buffer-size"));
-        Assertions.assertEquals("false", dynamic.get("commit.force-compact"));
+        Assertions.assertEquals(13, dynamic.size());
+        Assertions.assertEquals(
+                "32", dynamic.get(CoreOptions.NUM_SORTED_RUNS_COMPACTION_TRIGGER.key()));
+        Assertions.assertEquals("40", dynamic.get(CoreOptions.NUM_SORTED_RUNS_STOP_TRIGGER.key()));
+        Assertions.assertEquals(
+                "300", dynamic.get(CoreOptions.COMPACTION_MAX_SIZE_AMPLIFICATION_PERCENT.key()));
+        Assertions.assertEquals("6", dynamic.get(CoreOptions.COMPACTION_MIN_FILE_NUM.key()));
+        Assertions.assertEquals("256mb", dynamic.get(CoreOptions.WRITE_BUFFER_SIZE.key()));
+        Assertions.assertEquals("false", dynamic.get(CoreOptions.COMMIT_FORCE_COMPACT.key()));
         Assertions.assertEquals("true", dynamic.get("commit.discard-duplicate-files"));
-        Assertions.assertFalse(dynamic.containsKey("bucket"));
-        Assertions.assertFalse(dynamic.containsKey("bucket-key"));
-        Assertions.assertFalse(dynamic.containsKey("partition"));
-        Assertions.assertFalse(dynamic.containsKey("file.format"));
-        Assertions.assertFalse(dynamic.containsKey("primary-key"));
+        Assertions.assertEquals("1", dynamic.get(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key()));
+        Assertions.assertEquals("1", dynamic.get(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key()));
+        Assertions.assertEquals("30min", dynamic.get(CoreOptions.SNAPSHOT_TIME_RETAINED.key()));
+        Assertions.assertEquals("20", dynamic.get(CoreOptions.SNAPSHOT_EXPIRE_LIMIT.key()));
+        Assertions.assertEquals("15", dynamic.get(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key()));
+        Assertions.assertEquals("enabled", dynamic.get("custom.future.dynamic.option"));
+
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.BUCKET.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.BUCKET_KEY.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.PARTITION.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.PRIMARY_KEY.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.MERGE_ENGINE.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.SEQUENCE_FIELD.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.PATH.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.FILE_FORMAT.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.FILE_COMPRESSION.key()));
+        Assertions.assertFalse(dynamic.containsKey(CoreOptions.CHANGELOG_PRODUCER.key()));
+        Assertions.assertFalse(dynamic.containsKey(PaimonSinkOptions.CHANGELOG_TMP_PATH));
     }
 
     @Test
@@ -115,13 +165,23 @@ class PaimonSinkConfigDynamicWritePropsTest {
         Assertions.assertFalse(
                 Boolean.parseBoolean(rawTable.options().get("commit.discard-duplicate-files")));
 
-        // Open PaimonSink with runtime write-props including conflicting bucket=12 (must be
-        // ignored)
+        // Open PaimonSink with runtime write-props including snapshot retention and conflicting
+        // immutable options (must be skipped without throwing on Table#copy)
         Map<String, String> runtimeWriteProps = new HashMap<>();
-        runtimeWriteProps.put("bucket", "12");
+        runtimeWriteProps.put(CoreOptions.BUCKET.key(), "12");
+        runtimeWriteProps.put(CoreOptions.BUCKET_KEY.key(), "val");
+        runtimeWriteProps.put(CoreOptions.MERGE_ENGINE.key(), "first-row");
+        runtimeWriteProps.put(CoreOptions.FILE_FORMAT.key(), "orc");
+        runtimeWriteProps.put(CoreOptions.CHANGELOG_PRODUCER.key(), "lookup");
+        runtimeWriteProps.put(PaimonSinkOptions.CHANGELOG_TMP_PATH, "/tmp/changelog");
         runtimeWriteProps.put("commit.discard-duplicate-files", "true");
-        runtimeWriteProps.put("num-sorted-run.compaction-trigger", "32");
-        runtimeWriteProps.put("num-sorted-run.stop-trigger", "40");
+        runtimeWriteProps.put(CoreOptions.NUM_SORTED_RUNS_COMPACTION_TRIGGER.key(), "32");
+        runtimeWriteProps.put(CoreOptions.NUM_SORTED_RUNS_STOP_TRIGGER.key(), "40");
+        runtimeWriteProps.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "1");
+        runtimeWriteProps.put(CoreOptions.SNAPSHOT_NUM_RETAINED_MAX.key(), "1");
+        runtimeWriteProps.put(CoreOptions.SNAPSHOT_TIME_RETAINED.key(), "30min");
+        runtimeWriteProps.put(CoreOptions.SNAPSHOT_EXPIRE_LIMIT.key(), "20");
+        runtimeWriteProps.put(CoreOptions.MANIFEST_MERGE_MIN_COUNT.key(), "15");
 
         Map<String, Object> sinkMap = new HashMap<>();
         sinkMap.put("warehouse", warehouse);
@@ -134,7 +194,14 @@ class PaimonSinkConfigDynamicWritePropsTest {
         Assertions.assertEquals("true", loadedMain.options().get("commit.discard-duplicate-files"));
         Assertions.assertEquals(32, loadedMain.coreOptions().numSortedRunCompactionTrigger());
         Assertions.assertEquals(40, loadedMain.coreOptions().numSortedRunStopTrigger());
+        Assertions.assertEquals(1, loadedMain.coreOptions().snapshotNumRetainMin());
+        Assertions.assertEquals(1, loadedMain.coreOptions().snapshotNumRetainMax());
+        Assertions.assertEquals(30L, loadedMain.coreOptions().snapshotTimeRetain().toMinutes());
+        Assertions.assertEquals(20, loadedMain.coreOptions().snapshotExpireLimit());
+        Assertions.assertEquals(15, loadedMain.coreOptions().manifestMergeMinCount());
         Assertions.assertEquals(2, loadedMain.coreOptions().bucket());
+        Assertions.assertEquals(
+                CoreOptions.MergeEngine.DEDUPLICATE, loadedMain.coreOptions().mergeEngine());
         Assertions.assertTrue(
                 loadedMain
                         .coreOptions()
@@ -153,6 +220,8 @@ class PaimonSinkConfigDynamicWritePropsTest {
         Assertions.assertEquals(
                 "true", loadedBranch.options().get("commit.discard-duplicate-files"));
         Assertions.assertEquals(32, loadedBranch.coreOptions().numSortedRunCompactionTrigger());
+        Assertions.assertEquals(1, loadedBranch.coreOptions().snapshotNumRetainMin());
+        Assertions.assertEquals(1, loadedBranch.coreOptions().snapshotNumRetainMax());
 
         // setLoadTable re-applies dynamic props and accepts null safely
         mainSink.setLoadTable(rawTable);
@@ -233,6 +302,9 @@ class PaimonSinkConfigDynamicWritePropsTest {
     void testBlankKeysAndNullValuesAreIgnored() {
         Map<String, String> writeProps = new HashMap<>();
         writeProps.put(" num-sorted-run.compaction-trigger ", "16");
+        writeProps.put("", "empty-key");
+        writeProps.put("   ", "blank-key");
+        writeProps.put(null, "null-key");
         writeProps.put(CoreOptions.WRITE_ONLY.key(), null);
 
         Map<String, String> dynamic = PaimonSinkConfig.filterDynamicWriteProps(writeProps);

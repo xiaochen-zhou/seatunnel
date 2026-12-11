@@ -30,7 +30,7 @@ import org.apache.paimon.table.FileStoreTable;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -43,7 +43,7 @@ import java.util.stream.Stream;
 @Slf4j
 public class PaimonSinkConfig extends PaimonConfig {
 
-    // Preserve JDK-computed serialVersionUID from before DYNAMIC_WRITE_PROP_KEYS was added,
+    // Preserve JDK-computed serialVersionUID from before dynamic write-props support was added,
     // so Zeta master failover can deserialize in-flight Paimon jobs from IMAP_RUNNING_JOB_INFO.
     private static final long serialVersionUID = -7513742239747650324L;
 
@@ -107,40 +107,31 @@ public class PaimonSinkConfig extends PaimonConfig {
     }
 
     /**
-     * Write properties that can be re-applied on an existing Paimon table at runtime through {@link
-     * org.apache.paimon.table.Table#copy(Map)}.
+     * Table-creation / physical layout / connector-private options that must NOT be dynamically
+     * overlaid on an existing Paimon table via {@link org.apache.paimon.table.Table#copy(Map)}.
      *
-     * <p>Physical layout options ({@code bucket}, {@code bucket-key}, {@code partition}, primary
-     * key, file format ...) are intentionally excluded: they define how data files are laid out and
-     * changing them on an existing table would corrupt the bucket/schema contract. Only options
-     * that tune flush/compaction behaviour of the writer are applied.
+     * <p>Built as a blacklist anchored on Paimon's own {@link CoreOptions#IMMUTABLE_OPTIONS} plus
+     * {@code bucket} (rejected by {@code AbstractFileStoreTable.checkImmutability}) and physical
+     * layout / connector-internal keys, so all other official Paimon dynamic options (such as
+     * {@code snapshot.num-retained.min/max}, compaction, write buffer, manifest tuning, etc.) pass
+     * through automatically without maintaining a hardcoded whitelist.
      */
-    public static final Set<String> DYNAMIC_WRITE_PROP_KEYS =
-            Collections.unmodifiableSet(
-                    new LinkedHashSet<>(
-                            Arrays.asList(
-                                    CoreOptions.NUM_SORTED_RUNS_COMPACTION_TRIGGER.key(),
-                                    CoreOptions.NUM_SORTED_RUNS_STOP_TRIGGER.key(),
-                                    CoreOptions.COMPACTION_MAX_SIZE_AMPLIFICATION_PERCENT.key(),
-                                    CoreOptions.COMPACTION_SIZE_RATIO.key(),
-                                    CoreOptions.COMPACTION_MIN_FILE_NUM.key(),
-                                    CoreOptions.COMPACTION_OPTIMIZATION_INTERVAL.key(),
-                                    CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key(),
-                                    CoreOptions.COMMIT_FORCE_COMPACT.key(),
-                                    // Backported in paimon-bundle 1.1.1-ly.1 (upstream PR #6464);
-                                    // keep literal so connector compiles against upstream 1.1.1
-                                    // too.
-                                    "commit.discard-duplicate-files",
-                                    CoreOptions.WRITE_ONLY.key(),
-                                    CoreOptions.WRITE_BUFFER_SIZE.key(),
-                                    CoreOptions.WRITE_BUFFER_SPILLABLE.key(),
-                                    CoreOptions.LOCAL_MERGE_BUFFER_SIZE.key(),
-                                    CoreOptions.SORT_SPILL_BUFFER_SIZE.key(),
-                                    CoreOptions.TARGET_FILE_SIZE.key())));
+    public static final Set<String> NON_DYNAMIC_WRITE_PROP_KEYS = buildNonDynamicWritePropKeys();
+
+    private static Set<String> buildNonDynamicWritePropKeys() {
+        Set<String> keys = new LinkedHashSet<>(CoreOptions.IMMUTABLE_OPTIONS);
+        keys.add(CoreOptions.BUCKET.key());
+        keys.add(CoreOptions.PATH.key());
+        keys.add(CoreOptions.FILE_FORMAT.key());
+        keys.add(CoreOptions.FILE_COMPRESSION.key());
+        keys.add(CoreOptions.CHANGELOG_PRODUCER.key());
+        keys.add(PaimonSinkOptions.CHANGELOG_TMP_PATH);
+        return Collections.unmodifiableSet(keys);
+    }
 
     /**
-     * Runtime writer properties from {@code paimon.table.write-props}, filtered to the options that
-     * are safe to apply on an existing table.
+     * Runtime writer properties from {@code paimon.table.write-props}, passing through all options
+     * except immutable / physical layout keys in {@link #NON_DYNAMIC_WRITE_PROP_KEYS}.
      */
     public Map<String, String> getDynamicWriteProps() {
         return filterDynamicWriteProps(this.writeProps);
@@ -159,6 +150,9 @@ public class PaimonSinkConfig extends PaimonConfig {
         if (table.coreOptions().bucket() == -1
                 && table.schema().primaryKeys().isEmpty()
                 && dynamic.containsKey(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key())) {
+            log.info(
+                    "Skipping '{}' on unaware-bucket (bucket=-1) append-only Paimon table.",
+                    CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key());
             Map<String, String> copy = new HashMap<>(dynamic);
             copy.remove(CoreOptions.FULL_COMPACTION_DELTA_COMMITS.key());
             return copy;
@@ -171,11 +165,30 @@ public class PaimonSinkConfig extends PaimonConfig {
             return Collections.emptyMap();
         }
         Map<String, String> dynamic = new HashMap<>();
+        List<String> skippedImmutable = new ArrayList<>();
+        List<String> skippedInvalid = new ArrayList<>();
         for (Map.Entry<String, String> entry : writeProps.entrySet()) {
-            String key = entry.getKey() == null ? null : entry.getKey().trim();
-            if (key != null && entry.getValue() != null && DYNAMIC_WRITE_PROP_KEYS.contains(key)) {
-                dynamic.put(key, entry.getValue());
+            String rawKey = entry.getKey();
+            String key = rawKey == null ? null : rawKey.trim();
+            if (key == null || key.isEmpty() || entry.getValue() == null) {
+                skippedInvalid.add(rawKey == null ? "<null>" : rawKey);
+                continue;
             }
+            if (NON_DYNAMIC_WRITE_PROP_KEYS.contains(key)) {
+                skippedImmutable.add(key);
+                continue;
+            }
+            dynamic.put(key, entry.getValue());
+        }
+        if (!skippedImmutable.isEmpty()) {
+            log.info(
+                    "Skipping non-dynamic Paimon write properties on existing table: {}",
+                    skippedImmutable);
+        }
+        if (!skippedInvalid.isEmpty()) {
+            log.warn(
+                    "Ignoring Paimon write properties with blank key or null value: {}",
+                    skippedInvalid);
         }
         return dynamic;
     }
