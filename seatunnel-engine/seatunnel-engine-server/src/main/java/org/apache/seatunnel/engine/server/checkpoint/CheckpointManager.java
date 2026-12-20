@@ -215,6 +215,13 @@ public class CheckpointManager {
                         .collect(
                                 Collectors.toMap(
                                         CheckpointCoordinator::getPipelineId, Function.identity()));
+        if (checkpointMonitorService != null) {
+            checkpointMonitorService.onJobStarted(jobId, getExecutionRound());
+        }
+    }
+
+    long getExecutionRound() {
+        return jobMaster != null ? jobMaster.getInitializationTimestamp() : 0L;
     }
 
     private PipelineState getLatestCheckpointStateByType(
@@ -272,7 +279,7 @@ public class CheckpointManager {
                 Arrays.toString(Thread.currentThread().getStackTrace()));
         getCheckpointCoordinator(pipelineId).restoreCoordinator(alreadyStarted);
         if (!alreadyStarted && checkpointMonitorService != null) {
-            checkpointMonitorService.onPipelineRestored(jobId, pipelineId);
+            checkpointMonitorService.onPipelineRestored(jobId, getExecutionRound(), pipelineId);
         }
     }
 
@@ -356,9 +363,13 @@ public class CheckpointManager {
                 checkpointStorage.deleteCheckpoint(jobId + "");
             }
         }
-        if (checkpointMonitorService != null
-                && (jobStatus == JobStatus.FINISHED || jobStatus == JobStatus.CANCELED)) {
-            checkpointMonitorService.cleanupJob(jobId);
+        if (checkpointMonitorService != null) {
+            long executionRound = getExecutionRound();
+            if (jobStatus == JobStatus.FINISHED || jobStatus == JobStatus.CANCELED) {
+                checkpointMonitorService.cleanupJob(jobId, executionRound);
+            } else if (jobStatus != null && jobStatus.isEndState()) {
+                checkpointMonitorService.expireJob(jobId, executionRound);
+            }
         }
     }
 

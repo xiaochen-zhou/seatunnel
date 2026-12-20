@@ -25,6 +25,7 @@ import org.apache.seatunnel.engine.core.checkpoint.CheckpointType;
 import org.apache.seatunnel.engine.core.checkpoint.InProgressCheckpoint;
 
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -95,6 +96,99 @@ class HazelcastCheckpointOverviewStateStoreTest {
         store.remove(1L);
 
         awaitOverviewStats(store, 1L, 1L, 1L, 1);
+    }
+
+    @Test
+    void expireShouldClearResidualInProgressAndReclaimStatsOnTtlExpiry() {
+        IMap<Long, CheckpointOverview> iMap =
+                hazelcastInstance.getMap("checkpoint-overview-expire-" + System.nanoTime());
+        HazelcastCheckpointOverviewStateStore store =
+                new HazelcastCheckpointOverviewStateStore(iMap);
+        try {
+            store.updateOverview(
+                    10L,
+                    1,
+                    pipeline -> {
+                        pipeline.getCounts().incrementTriggered();
+                        pipeline.getCounts().incrementInProgress();
+                        pipeline.getInProgress()
+                                .add(
+                                        new InProgressCheckpoint(
+                                                301L, CheckpointType.CHECKPOINT_TYPE, 10L, 1, 2));
+                        pipeline.addHistory(historyEntry(10L, 1, 300L), 8);
+                    });
+            awaitOverviewStats(store, 1L, 1L, 1L, 1);
+
+            store.expire(10L, 2L, TimeUnit.SECONDS);
+
+            // Residual in-progress state is cleared immediately while history stays readable until
+            // TTL expiry.
+            CheckpointOverview retained = store.get(10L);
+            Assertions.assertNotNull(retained);
+            Assertions.assertEquals(0L, retained.getPipelines().get(1).getCounts().getInProgress());
+            Assertions.assertTrue(retained.getPipelines().get(1).getInProgress().isEmpty());
+            awaitOverviewStats(store, 1L, 0L, 1L, 1);
+
+            // Entry and logical counters are reclaimed automatically once the TTL elapses.
+            await().atMost(10, TimeUnit.SECONDS)
+                    .untilAsserted(
+                            () -> {
+                                Assertions.assertNull(store.get(10L));
+                                assertEquals(0L, store.getOverviewJobCount());
+                                assertEquals(0L, store.getInProgressCheckpointCount());
+                                assertEquals(0L, store.getRetainedHistoryCount());
+                                assertEquals(0, store.size());
+                            });
+
+            // Expiring a non-existent job is a no-op and does not create a phantom entry.
+            store.expire(999L, 2L, TimeUnit.SECONDS);
+            Assertions.assertNull(store.get(999L));
+            assertEquals(0, store.size());
+
+            // Non-positive TTL removes immediately.
+            store.updateOverview(
+                    11L, 1, pipeline -> pipeline.addHistory(historyEntry(11L, 1, 302L), 8));
+            awaitOverviewStats(store, 1L, 0L, 1L, 1);
+            store.expire(11L, 0L, TimeUnit.SECONDS);
+            Assertions.assertNull(store.get(11L));
+            awaitOverviewStats(store, 0L, 0L, 0L, 0);
+        } finally {
+            store.close();
+        }
+    }
+
+    @Test
+    void updateOverviewAfterExpireShouldClearTtlWhenSameJobIdRestarts() {
+        IMap<Long, CheckpointOverview> iMap =
+                hazelcastInstance.getMap("checkpoint-overview-restart-" + System.nanoTime());
+        HazelcastCheckpointOverviewStateStore store =
+                new HazelcastCheckpointOverviewStateStore(iMap);
+        try {
+            store.updateOverview(
+                    20L, 1, pipeline -> pipeline.addHistory(historyEntry(20L, 1, 400L), 8));
+            awaitOverviewStats(store, 1L, 0L, 1L, 1);
+
+            // Simulate SAVEPOINT_DONE setting a short TTL, followed by restarting the same jobId
+            // from savepoint and recording a new checkpoint event.
+            store.expire(20L, 2L, TimeUnit.SECONDS);
+            Assertions.assertTrue(iMap.getEntryView(20L).getTtl() < Long.MAX_VALUE);
+
+            store.updateOverview(
+                    20L, 1, pipeline -> pipeline.addHistory(historyEntry(20L, 1, 401L), 8));
+            assertEquals(Long.MAX_VALUE, iMap.getEntryView(20L).getTtl());
+
+            // Confirm the active entry survives past the former 2-second TTL.
+            await().pollDelay(3, TimeUnit.SECONDS)
+                    .atMost(5, TimeUnit.SECONDS)
+                    .untilAsserted(
+                            () -> {
+                                CheckpointOverview active = store.get(20L);
+                                Assertions.assertNotNull(active);
+                                assertEquals(2, active.getPipelines().get(1).getHistory().size());
+                            });
+        } finally {
+            store.close();
+        }
     }
 
     private static void awaitOverviewStats(

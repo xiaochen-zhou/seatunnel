@@ -950,7 +950,7 @@ public class CheckpointCoordinator {
         CompletableFuture<PendingCheckpoint> savepoint;
         synchronized (lock) {
             while (pendingCounter.get() > 0 && !shutdown) {
-                Thread.sleep(500);
+                lock.wait(500L);
             }
             if (shutdown || isCompleted()) {
                 return completableFutureWithError(
@@ -1175,16 +1175,28 @@ public class CheckpointCoordinator {
                         executorService)
                 .thenApplyAsync(
                         pendingCheckpoint -> {
-                            pendingCheckpoints.put(
-                                    pendingCheckpoint.getCheckpointId(), pendingCheckpoint);
-                            if (checkpointMonitorService != null) {
-                                checkpointMonitorService.onCheckpointTriggered(
-                                        jobId,
-                                        plan.getPipelineId(),
-                                        pendingCheckpoint.getCheckpointId(),
-                                        pendingCheckpoint.getCheckpointType(),
-                                        pendingCheckpoint.getCheckpointTimestamp(),
-                                        pendingCheckpoint.getTotalSubtasks());
+                            synchronized (lock) {
+                                if (shutdown || isCompleted()) {
+                                    pendingCheckpoint.abortCheckpoint(
+                                            CheckpointCloseReason.CHECKPOINT_COORDINATOR_SHUTDOWN,
+                                            null);
+                                    throw new CompletionException(
+                                            new CheckpointException(
+                                                    CheckpointCloseReason
+                                                            .CHECKPOINT_COORDINATOR_SHUTDOWN));
+                                }
+                                pendingCheckpoints.put(
+                                        pendingCheckpoint.getCheckpointId(), pendingCheckpoint);
+                                if (checkpointMonitorService != null) {
+                                    checkpointMonitorService.onCheckpointTriggered(
+                                            jobId,
+                                            executionRound(),
+                                            plan.getPipelineId(),
+                                            pendingCheckpoint.getCheckpointId(),
+                                            pendingCheckpoint.getCheckpointType(),
+                                            pendingCheckpoint.getCheckpointTimestamp(),
+                                            pendingCheckpoint.getTotalSubtasks());
+                                }
                             }
                             return pendingCheckpoint;
                         },
@@ -1292,6 +1304,7 @@ public class CheckpointCoordinator {
                                                             .CHECKPOINT_COORDINATOR_RESET) {
                                         checkpointMonitorService.onCheckpointFailed(
                                                 jobId,
+                                                executionRound(),
                                                 plan.getPipelineId(),
                                                 pendingCheckpoint.getCheckpointId(),
                                                 pendingCheckpoint.getCheckpointType(),
@@ -1310,6 +1323,7 @@ public class CheckpointCoordinator {
             closedIdleTask.clear();
             pendingCounter.set(0);
             schemaChanging.set(false);
+            lock.notifyAll();
             // Only remove the persisted ready-to-close state when the coordinator truly ends
             // (completed/failed/cancelled). During pipeline restore or master failover, RESET
             // preserves the IMap entry so restoreCoordinator() can recover from it.
@@ -1326,7 +1340,7 @@ public class CheckpointCoordinator {
         }
         if (checkpointMonitorService != null
                 && closedReason == CheckpointCloseReason.CHECKPOINT_COORDINATOR_RESET) {
-            checkpointMonitorService.clearInProgress(jobId, pipelineId);
+            checkpointMonitorService.clearInProgress(jobId, executionRound(), pipelineId);
         }
     }
     /**
@@ -1376,6 +1390,7 @@ public class CheckpointCoordinator {
         if (checkpointMonitorService != null) {
             checkpointMonitorService.onCheckpointAcknowledge(
                     jobId,
+                    executionRound(),
                     plan.getPipelineId(),
                     pendingCheckpoint.getCheckpointId(),
                     pendingCheckpoint.getAcknowledgedSubtasks(),
@@ -1475,9 +1490,10 @@ public class CheckpointCoordinator {
                 completedCheckpoint.getPipelineId(),
                 completedCheckpoint.getCheckpointId());
         latestCompletedCheckpoint = completedCheckpoint;
-        if (checkpointMonitorService != null) {
+        if (checkpointMonitorService != null && !shutdown) {
             long stateSize = CheckpointMonitorService.calculateStateSize(completedCheckpoint);
-            checkpointMonitorService.onCheckpointCompleted(completedCheckpoint, stateSize);
+            checkpointMonitorService.onCheckpointCompleted(
+                    completedCheckpoint, executionRound(), stateSize);
         }
         if (!notifyCompleted(completedCheckpoint)) {
             return;
@@ -1486,7 +1502,11 @@ public class CheckpointCoordinator {
         if (pendingCheckpoint != null) {
             pendingCheckpoint.abortCheckpointTimeoutFutureWhenIsCompleted();
         }
-        pendingCounter.decrementAndGet();
+        if (pendingCounter.decrementAndGet() <= 0) {
+            synchronized (lock) {
+                lock.notifyAll();
+            }
+        }
 
         if (isCompleted()) {
             cleanPendingCheckpoint(CheckpointCloseReason.CHECKPOINT_COORDINATOR_COMPLETED);
@@ -1687,6 +1707,10 @@ public class CheckpointCoordinator {
                     pipelineId,
                     checkpoint.getCheckpointId());
         }
+    }
+
+    private long executionRound() {
+        return checkpointManager != null ? checkpointManager.getExecutionRound() : 0L;
     }
 
     public String getCheckpointStateImapKey() {

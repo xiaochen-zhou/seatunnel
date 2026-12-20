@@ -19,6 +19,8 @@ package org.apache.seatunnel.engine.server.checkpoint.monitor;
 
 import org.apache.seatunnel.shade.com.google.common.base.Strings;
 
+import org.apache.seatunnel.engine.common.config.server.ServerConfigOptions;
+import org.apache.seatunnel.engine.common.job.JobStatus;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointHistoryEntry;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointInfo;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointOverview;
@@ -32,6 +34,7 @@ import org.apache.seatunnel.engine.server.checkpoint.SubtaskStatistics;
 import org.apache.seatunnel.engine.server.checkpoint.TaskStatistics;
 import org.apache.seatunnel.engine.server.common.SeaTunnelEngineContext;
 import org.apache.seatunnel.engine.server.common.statestore.checkpoint.CheckpointOverviewStateStore;
+import org.apache.seatunnel.engine.server.common.statestore.checkpoint.CheckpointOverviewStateStore.SerializablePipelineUpdater;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -40,7 +43,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Consumer;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -48,12 +51,36 @@ public class CheckpointMonitorService {
 
     private final SeaTunnelEngineContext engineContext;
     private final int maxHistorySize;
-
+    private final long expireDuration;
+    private final TimeUnit expireTimeUnit;
     private volatile CheckpointOverviewStateStore overviewMap;
 
     public CheckpointMonitorService(SeaTunnelEngineContext engineContext, int maxHistorySize) {
+        this(
+                engineContext,
+                maxHistorySize,
+                ServerConfigOptions.MasterServerConfigOptions.HISTORY_JOB_EXPIRE_MINUTES
+                        .defaultValue());
+    }
+
+    /**
+     * @param historyJobExpireMinutes TTL in minutes for terminated jobs retained via {@link
+     *     #expireJob(long)}; values {@code <= 0} remove the entry immediately.
+     */
+    public CheckpointMonitorService(
+            SeaTunnelEngineContext engineContext, int maxHistorySize, int historyJobExpireMinutes) {
+        this(engineContext, maxHistorySize, historyJobExpireMinutes, TimeUnit.MINUTES);
+    }
+
+    CheckpointMonitorService(
+            SeaTunnelEngineContext engineContext,
+            int maxHistorySize,
+            long expireDuration,
+            TimeUnit expireTimeUnit) {
         this.engineContext = engineContext;
         this.maxHistorySize = maxHistorySize;
+        this.expireDuration = expireDuration;
+        this.expireTimeUnit = Objects.requireNonNull(expireTimeUnit, "expireTimeUnit");
     }
 
     private CheckpointOverviewStateStore getOverviewMap() {
@@ -71,6 +98,26 @@ public class CheckpointMonitorService {
         return overviewMap;
     }
 
+    public void onJobStarted(long jobId) {
+        onJobStarted(jobId, 0L);
+    }
+
+    /**
+     * Marks an existing overview entry active for {@code executionRound} after job initialization
+     * succeeds, clearing any prior terminal deadline and TTL on the distributed entry.
+     */
+    public void onJobStarted(long jobId, long executionRound) {
+        try {
+            getOverviewMap().startRound(jobId, executionRound);
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Failed to clear checkpoint monitor expiration for started job {} (round={})",
+                    jobId,
+                    executionRound,
+                    e);
+        }
+    }
+
     public void onCheckpointTriggered(
             long jobId,
             int pipelineId,
@@ -78,71 +125,90 @@ public class CheckpointMonitorService {
             CheckpointType checkpointType,
             long triggerTimestamp,
             int totalSubtasks) {
-        updateOverview(
+        onCheckpointTriggered(
                 jobId,
+                0L,
                 pipelineId,
-                pipeline -> {
-                    pipeline.getCounts().incrementTriggered();
-                    pipeline.getCounts().incrementInProgress();
-                    removeInProgressIfExists(pipeline, checkpointId);
-                    pipeline.getInProgress()
-                            .add(
-                                    new InProgressCheckpoint(
-                                            checkpointId,
-                                            checkpointType,
-                                            triggerTimestamp,
-                                            0,
-                                            totalSubtasks));
-                });
+                checkpointId,
+                checkpointType,
+                triggerTimestamp,
+                totalSubtasks);
+    }
+
+    public void onCheckpointTriggered(
+            long jobId,
+            long executionRound,
+            int pipelineId,
+            long checkpointId,
+            CheckpointType checkpointType,
+            long triggerTimestamp,
+            int totalSubtasks) {
+        getOverviewMap()
+                .updateOverview(
+                        jobId,
+                        pipelineId,
+                        executionRound,
+                        true,
+                        false,
+                        new TriggerUpdater(
+                                checkpointId, checkpointType, triggerTimestamp, totalSubtasks));
     }
 
     public void onCheckpointAcknowledge(
             long jobId, int pipelineId, long checkpointId, int acknowledged, int total) {
-        updateOverview(
-                jobId,
-                pipelineId,
-                pipeline ->
-                        pipeline.getInProgress().stream()
-                                .filter(cp -> cp.getCheckpointId() == checkpointId)
-                                .findFirst()
-                                .ifPresent(
-                                        cp -> {
-                                            cp.setAcknowledgedSubtasks(acknowledged);
-                                            cp.setTotalSubtasks(total);
-                                        }));
+        onCheckpointAcknowledge(jobId, 0L, pipelineId, checkpointId, acknowledged, total);
+    }
+
+    public void onCheckpointAcknowledge(
+            long jobId,
+            long executionRound,
+            int pipelineId,
+            long checkpointId,
+            int acknowledged,
+            int total) {
+        getOverviewMap()
+                .updateOverview(
+                        jobId,
+                        pipelineId,
+                        executionRound,
+                        false,
+                        false,
+                        new AcknowledgeUpdater(checkpointId, acknowledged, total));
     }
 
     public void onCheckpointCompleted(CompletedCheckpoint checkpoint, long stateSizeBytes) {
-        updateOverview(
-                checkpoint.getJobId(),
-                checkpoint.getPipelineId(),
-                pipeline -> {
-                    pipeline.getCounts().incrementCompleted();
-                    removeInProgressIfExists(pipeline, checkpoint.getCheckpointId());
-                    CheckpointInfo info =
-                            CheckpointInfo.builder()
-                                    .checkpointId(checkpoint.getCheckpointId())
-                                    .checkpointType(checkpoint.getCheckpointType())
-                                    .status(CheckpointStatus.COMPLETED)
-                                    .triggerTimestamp(checkpoint.getCheckpointTimestamp())
-                                    .completedTimestamp(checkpoint.getCompletedTimestamp())
-                                    .durationMillis(
-                                            checkpoint.getCompletedTimestamp()
-                                                    - checkpoint.getCheckpointTimestamp())
-                                    .stateSize(stateSizeBytes)
-                                    .build();
-                    pipeline.setLatestCompleted(info);
-                    if (checkpoint.getCheckpointType().isSavepoint()) {
-                        pipeline.setLatestSavepoint(info);
-                    }
-                    pipeline.addHistory(
-                            CheckpointHistoryEntry.builder()
-                                    .jobId(checkpoint.getJobId())
-                                    .pipelineId(checkpoint.getPipelineId())
-                                    .checkpointInfo(info)
-                                    .build(),
-                            maxHistorySize);
-                });
+        onCheckpointCompleted(checkpoint, 0L, stateSizeBytes);
+    }
+
+    public void onCheckpointCompleted(
+            CompletedCheckpoint checkpoint, long executionRound, long stateSizeBytes) {
+        CheckpointInfo info =
+                CheckpointInfo.builder()
+                        .checkpointId(checkpoint.getCheckpointId())
+                        .checkpointType(checkpoint.getCheckpointType())
+                        .status(CheckpointStatus.COMPLETED)
+                        .triggerTimestamp(checkpoint.getCheckpointTimestamp())
+                        .completedTimestamp(checkpoint.getCompletedTimestamp())
+                        .durationMillis(
+                                checkpoint.getCompletedTimestamp()
+                                        - checkpoint.getCheckpointTimestamp())
+                        .stateSize(stateSizeBytes)
+                        .build();
+        CheckpointHistoryEntry entry =
+                CheckpointHistoryEntry.builder()
+                        .jobId(checkpoint.getJobId())
+                        .pipelineId(checkpoint.getPipelineId())
+                        .checkpointInfo(info)
+                        .build();
+        getOverviewMap()
+                .updateOverview(
+                        checkpoint.getJobId(),
+                        checkpoint.getPipelineId(),
+                        executionRound,
+                        false,
+                        false,
+                        new CompleteUpdater(
+                                checkpoint.getCheckpointId(), info, entry, maxHistorySize));
     }
 
     public void onCheckpointFailed(
@@ -153,46 +219,139 @@ public class CheckpointMonitorService {
             CheckpointCloseReason reason,
             Throwable cause,
             long triggerTimestamp) {
-        updateOverview(
-                jobId,
-                pipelineId,
-                pipeline -> {
-                    pipeline.getCounts().incrementFailed();
-                    removeInProgressIfExists(pipeline, checkpointId);
-                    CheckpointInfo info =
-                            CheckpointInfo.builder()
-                                    .checkpointId(checkpointId)
-                                    .checkpointType(type)
-                                    .status(
-                                            CheckpointCloseReason.CHECKPOINT_COORDINATOR_COMPLETED
-                                                            == reason
-                                                    ? CheckpointStatus.CANCELED
-                                                    : CheckpointStatus.FAILED)
-                                    .triggerTimestamp(triggerTimestamp)
-                                    .failureReason(
-                                            cause == null
-                                                    ? reason.message()
-                                                    : Strings.nullToEmpty(reason.message())
-                                                            + " - "
-                                                            + cause.getMessage())
-                                    .build();
-                    pipeline.setLatestFailed(info);
-                    pipeline.addHistory(
-                            CheckpointHistoryEntry.builder()
-                                    .jobId(jobId)
-                                    .pipelineId(pipelineId)
-                                    .checkpointInfo(info)
-                                    .build(),
-                            maxHistorySize);
-                });
+        onCheckpointFailed(
+                jobId, 0L, pipelineId, checkpointId, type, reason, cause, triggerTimestamp);
+    }
+
+    public void onCheckpointFailed(
+            long jobId,
+            long executionRound,
+            int pipelineId,
+            long checkpointId,
+            CheckpointType type,
+            CheckpointCloseReason reason,
+            Throwable cause,
+            long triggerTimestamp) {
+        CheckpointInfo info =
+                CheckpointInfo.builder()
+                        .checkpointId(checkpointId)
+                        .checkpointType(type)
+                        .status(
+                                CheckpointCloseReason.CHECKPOINT_COORDINATOR_COMPLETED == reason
+                                        ? CheckpointStatus.CANCELED
+                                        : CheckpointStatus.FAILED)
+                        .triggerTimestamp(triggerTimestamp)
+                        .failureReason(
+                                cause == null
+                                        ? reason.message()
+                                        : Strings.nullToEmpty(reason.message())
+                                                + " - "
+                                                + cause.getMessage())
+                        .build();
+        CheckpointHistoryEntry entry =
+                CheckpointHistoryEntry.builder()
+                        .jobId(jobId)
+                        .pipelineId(pipelineId)
+                        .checkpointInfo(info)
+                        .build();
+        getOverviewMap()
+                .updateOverview(
+                        jobId,
+                        pipelineId,
+                        executionRound,
+                        false,
+                        true,
+                        new FailUpdater(checkpointId, info, entry, maxHistorySize));
     }
 
     public void onPipelineRestored(long jobId, int pipelineId) {
-        updateOverview(jobId, pipelineId, pipeline -> pipeline.getCounts().incrementRestored());
+        onPipelineRestored(jobId, 0L, pipelineId);
+    }
+
+    public void onPipelineRestored(long jobId, long executionRound, int pipelineId) {
+        getOverviewMap()
+                .updateOverview(
+                        jobId, pipelineId, executionRound, true, false, RestoreUpdater.INSTANCE);
     }
 
     public void cleanupJob(long jobId) {
-        getOverviewMap().remove(jobId);
+        cleanupJob(jobId, 0L);
+    }
+
+    public boolean cleanupJob(long jobId, long executionRound) {
+        try {
+            getOverviewMap().remove(jobId, executionRound);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Failed to clean up checkpoint monitor state for job {} (round={}, ttl=0)",
+                    jobId,
+                    executionRound,
+                    e);
+            return false;
+        }
+    }
+
+    public void expireJob(long jobId) {
+        expireJob(jobId, 0L);
+    }
+
+    public boolean expireJob(long jobId, long executionRound) {
+        if (expireDuration <= 0L) {
+            return cleanupJob(jobId, executionRound);
+        }
+        try {
+            getOverviewMap().expire(jobId, executionRound, expireDuration, expireTimeUnit, false);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Failed to expire checkpoint monitor state for job {} (round={}, ttl={} {})",
+                    jobId,
+                    executionRound,
+                    expireDuration,
+                    expireTimeUnit,
+                    e);
+            return false;
+        }
+    }
+
+    /**
+     * Idempotent distributed fallback invoked by {@code CoordinatorService} when processing a
+     * persisted {@code JobCleanupRecord}, ensuring a failed initial cleanup or master failover
+     * still enforces the original terminal expiration deadline without touching newer rounds.
+     */
+    public boolean ensureTerminalCleanup(
+            long jobId, long executionRound, JobStatus finalStatus, long terminalTimeMillis) {
+        if (finalStatus == null || !finalStatus.isEndState()) {
+            return true;
+        }
+        if (finalStatus == JobStatus.FINISHED
+                || finalStatus == JobStatus.CANCELED
+                || expireDuration <= 0L) {
+            return cleanupJob(jobId, executionRound);
+        }
+        long configuredTtlMillis = expireTimeUnit.toMillis(expireDuration);
+        long elapsedMillis =
+                terminalTimeMillis > 0L
+                        ? Math.max(0L, System.currentTimeMillis() - terminalTimeMillis)
+                        : 0L;
+        long remainingTtlMillis = configuredTtlMillis - elapsedMillis;
+        if (remainingTtlMillis <= 0L) {
+            return cleanupJob(jobId, executionRound);
+        }
+        try {
+            getOverviewMap()
+                    .expire(jobId, executionRound, remainingTtlMillis, TimeUnit.MILLISECONDS, true);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn(
+                    "Failed to enforce terminal checkpoint monitor expiration for job {} (round={}, remainingTtl={}ms)",
+                    jobId,
+                    executionRound,
+                    remainingTtlMillis,
+                    e);
+            return false;
+        }
     }
 
     public Optional<CheckpointOverview> getOverview(long jobId) {
@@ -228,13 +387,18 @@ public class CheckpointMonitorService {
     }
 
     public void clearInProgress(long jobId, int pipelineId) {
-        updateOverview(
-                jobId,
-                pipelineId,
-                pipeline -> {
-                    pipeline.getCounts().setInProgress(0);
-                    pipeline.getInProgress().clear();
-                });
+        clearInProgress(jobId, 0L, pipelineId);
+    }
+
+    public void clearInProgress(long jobId, long executionRound, int pipelineId) {
+        getOverviewMap()
+                .updateOverview(
+                        jobId,
+                        pipelineId,
+                        executionRound,
+                        false,
+                        false,
+                        ClearInProgressUpdater.INSTANCE);
     }
 
     public long getOverviewJobCount() {
@@ -249,12 +413,8 @@ public class CheckpointMonitorService {
         return getOverviewMap().getRetainedHistoryCount();
     }
 
-    private void updateOverview(
-            long jobId, int pipelineId, Consumer<PipelineCheckpointOverview> consumer) {
-        getOverviewMap().updateOverview(jobId, pipelineId, consumer);
-    }
-
-    private void removeInProgressIfExists(PipelineCheckpointOverview pipeline, long checkpointId) {
+    private static void removeInProgressIfExists(
+            PipelineCheckpointOverview pipeline, long checkpointId) {
         pipeline.getInProgress().removeIf(cp -> cp.getCheckpointId() == checkpointId);
     }
 
@@ -266,5 +426,142 @@ public class CheckpointMonitorService {
                 .filter(Objects::nonNull)
                 .mapToLong(SubtaskStatistics::getStateSize)
                 .sum();
+    }
+
+    private static final class TriggerUpdater implements SerializablePipelineUpdater {
+        private static final long serialVersionUID = 1L;
+        private final long checkpointId;
+        private final CheckpointType checkpointType;
+        private final long triggerTimestamp;
+        private final int totalSubtasks;
+
+        private TriggerUpdater(
+                long checkpointId,
+                CheckpointType checkpointType,
+                long triggerTimestamp,
+                int totalSubtasks) {
+            this.checkpointId = checkpointId;
+            this.checkpointType = checkpointType;
+            this.triggerTimestamp = triggerTimestamp;
+            this.totalSubtasks = totalSubtasks;
+        }
+
+        @Override
+        public void accept(PipelineCheckpointOverview pipeline) {
+            pipeline.getCounts().incrementTriggered();
+            pipeline.getCounts().incrementInProgress();
+            removeInProgressIfExists(pipeline, checkpointId);
+            pipeline.getInProgress()
+                    .add(
+                            new InProgressCheckpoint(
+                                    checkpointId,
+                                    checkpointType,
+                                    triggerTimestamp,
+                                    0,
+                                    totalSubtasks));
+        }
+    }
+
+    private static final class AcknowledgeUpdater implements SerializablePipelineUpdater {
+        private static final long serialVersionUID = 1L;
+        private final long checkpointId;
+        private final int acknowledged;
+        private final int total;
+
+        private AcknowledgeUpdater(long checkpointId, int acknowledged, int total) {
+            this.checkpointId = checkpointId;
+            this.acknowledged = acknowledged;
+            this.total = total;
+        }
+
+        @Override
+        public void accept(PipelineCheckpointOverview pipeline) {
+            pipeline.getInProgress().stream()
+                    .filter(cp -> cp.getCheckpointId() == checkpointId)
+                    .findFirst()
+                    .ifPresent(
+                            cp -> {
+                                cp.setAcknowledgedSubtasks(acknowledged);
+                                cp.setTotalSubtasks(total);
+                            });
+        }
+    }
+
+    private static final class CompleteUpdater implements SerializablePipelineUpdater {
+        private static final long serialVersionUID = 1L;
+        private final long checkpointId;
+        private final CheckpointInfo info;
+        private final CheckpointHistoryEntry entry;
+        private final int maxHistorySize;
+
+        private CompleteUpdater(
+                long checkpointId,
+                CheckpointInfo info,
+                CheckpointHistoryEntry entry,
+                int maxHistorySize) {
+            this.checkpointId = checkpointId;
+            this.info = info;
+            this.entry = entry;
+            this.maxHistorySize = maxHistorySize;
+        }
+
+        @Override
+        public void accept(PipelineCheckpointOverview pipeline) {
+            pipeline.getCounts().incrementCompleted();
+            removeInProgressIfExists(pipeline, checkpointId);
+            pipeline.setLatestCompleted(info);
+            if (info.getCheckpointType() != null && info.getCheckpointType().isSavepoint()) {
+                pipeline.setLatestSavepoint(info);
+            }
+            pipeline.addHistory(entry, maxHistorySize);
+        }
+    }
+
+    private static final class FailUpdater implements SerializablePipelineUpdater {
+        private static final long serialVersionUID = 1L;
+        private final long checkpointId;
+        private final CheckpointInfo info;
+        private final CheckpointHistoryEntry entry;
+        private final int maxHistorySize;
+
+        private FailUpdater(
+                long checkpointId,
+                CheckpointInfo info,
+                CheckpointHistoryEntry entry,
+                int maxHistorySize) {
+            this.checkpointId = checkpointId;
+            this.info = info;
+            this.entry = entry;
+            this.maxHistorySize = maxHistorySize;
+        }
+
+        @Override
+        public void accept(PipelineCheckpointOverview pipeline) {
+            pipeline.getCounts().incrementFailed();
+            removeInProgressIfExists(pipeline, checkpointId);
+            pipeline.setLatestFailed(info);
+            pipeline.addHistory(entry, maxHistorySize);
+        }
+    }
+
+    private static final class RestoreUpdater implements SerializablePipelineUpdater {
+        private static final long serialVersionUID = 1L;
+        private static final RestoreUpdater INSTANCE = new RestoreUpdater();
+
+        @Override
+        public void accept(PipelineCheckpointOverview pipeline) {
+            pipeline.getCounts().incrementRestored();
+        }
+    }
+
+    private static final class ClearInProgressUpdater implements SerializablePipelineUpdater {
+        private static final long serialVersionUID = 1L;
+        private static final ClearInProgressUpdater INSTANCE = new ClearInProgressUpdater();
+
+        @Override
+        public void accept(PipelineCheckpointOverview pipeline) {
+            pipeline.getCounts().setInProgress(0);
+            pipeline.getInProgress().clear();
+        }
     }
 }

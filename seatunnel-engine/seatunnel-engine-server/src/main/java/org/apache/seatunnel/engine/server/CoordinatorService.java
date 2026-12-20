@@ -299,7 +299,10 @@ public class CoordinatorService {
                                 .setNameFormat("seatunnel-pipeline-cleanup-%d")
                                 .build());
         pipelineCleanupScheduler.scheduleAtFixedRate(
-                this::cleanupPendingPipelines,
+                () -> {
+                    cleanupPendingPipelines();
+                    cleanupOverduePendingJobs();
+                },
                 PIPELINE_CLEANUP_INTERVAL_SECONDS,
                 PIPELINE_CLEANUP_INTERVAL_SECONDS,
                 TimeUnit.SECONDS);
@@ -693,11 +696,14 @@ public class CoordinatorService {
         }
         IMap<PipelineLocation, PipelineCleanupRecord> pendingCleanupIMap =
                 this.pendingPipelineCleanupIMap;
-        if (pendingCleanupIMap == null || pendingCleanupIMap.isEmpty()) {
+        if (pendingCleanupIMap == null) {
             return;
         }
 
         try {
+            if (pendingCleanupIMap.isEmpty()) {
+                return;
+            }
             for (Map.Entry<PipelineLocation, PipelineCleanupRecord> entry :
                     pendingCleanupIMap.entrySet()) {
                 processPendingPipelineCleanup(entry.getKey(), entry.getValue());
@@ -711,6 +717,39 @@ public class CoordinatorService {
             logger.warning(
                     String.format(
                             "Unexpected exception in pending pipeline cleanup: %s",
+                            ExceptionUtils.getMessage(t)),
+                    t);
+        }
+    }
+
+    private void cleanupOverduePendingJobs() {
+        if (!isActive) {
+            return;
+        }
+        IMap<Long, JobCleanupRecord> cleanupIMap = this.pendingJobCleanupIMap;
+        if (cleanupIMap == null) {
+            return;
+        }
+        try {
+            if (cleanupIMap.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<Long, JobCleanupRecord> entry : cleanupIMap.entrySet()) {
+                JobCleanupRecord record = entry.getValue();
+                if (record != null
+                        && (isMonitorOnlyCleanupRecord(record) || isCleanupDelayElapsed(record))) {
+                    processPendingJobCleanup(entry.getKey(), record);
+                }
+            }
+        } catch (HazelcastInstanceNotActiveException e) {
+            logger.warning(
+                    String.format(
+                            "Skip overdue pending job cleanup: hazelcast not active: %s",
+                            ExceptionUtils.getMessage(e)));
+        } catch (Throwable t) {
+            logger.warning(
+                    String.format(
+                            "Unexpected exception in overdue pending job cleanup: %s",
                             ExceptionUtils.getMessage(t)),
                     t);
         }
@@ -864,11 +903,13 @@ public class CoordinatorService {
             return;
         }
         long remainingDelayMillis =
-                Math.max(
-                        0L,
-                        record.getCreateTimeMillis()
-                                + engineConfig.getStateCleanupDelayMillis()
-                                - System.currentTimeMillis());
+                isMonitorOnlyCleanupRecord(record)
+                        ? 0L
+                        : Math.max(
+                                0L,
+                                record.getCreateTimeMillis()
+                                        + engineConfig.getStateCleanupDelayMillis()
+                                        - System.currentTimeMillis());
         ScheduledExecutorService cleanupScheduler = seaTunnelServer.getMonitorService();
         if (cleanupScheduler == null) {
             cleanupScheduler = masterActiveListener;
@@ -897,6 +938,12 @@ public class CoordinatorService {
             removePendingJobCleanupRecord(jobId, record);
             return;
         }
+        if (isMonitorOnlyCleanupRecord(record)) {
+            if (ensureTerminalCheckpointMonitorCleanup(jobId, record)) {
+                removePendingJobCleanupRecord(jobId, record);
+            }
+            return;
+        }
         if (!isCleanupDelayElapsed(record)) {
             // The executor can run slightly before the wall-clock cleanup deadline.
             // Preserve the record by scheduling the remaining delay instead of dropping it.
@@ -904,32 +951,94 @@ public class CoordinatorService {
             return;
         }
 
-        JobInfo currentJobInfo = runningJobInfoIMap.get(jobId);
-        if (currentJobInfo == null) {
-            cleanupPendingJobStateMaps(record);
-            removePendingJobCleanupRecord(jobId, record);
-            return;
-        }
-        if (!isCleanupOwnedByCurrentJob(currentJobInfo, jobId, record)) {
-            removePendingJobCleanupRecord(jobId, record);
-            return;
-        }
-
-        if (!runningJobInfoIMap.remove(jobId, currentJobInfo)) {
-            JobInfo latestJobInfo = runningJobInfoIMap.get(jobId);
-            if (latestJobInfo == null) {
-                cleanupPendingJobStateMaps(record);
-                removePendingJobCleanupRecord(jobId, record);
-            } else if (!Objects.equals(
-                    latestJobInfo.getInitializationTimestamp(),
-                    record.getOwnerInitializationTimestamp())) {
-                removePendingJobCleanupRecord(jobId, record);
+        JobCleanupRecord monitorOnlyRecord = null;
+        boolean locked = false;
+        try {
+            pendingJobCleanupIMap.lock(jobId);
+            locked = true;
+            JobCleanupRecord currentRecord = pendingJobCleanupIMap.get(jobId);
+            if (!record.equals(currentRecord)) {
+                return;
             }
-            return;
+
+            JobInfo currentJobInfo = runningJobInfoIMap.get(jobId);
+            if (currentJobInfo == null) {
+                cleanupPendingJobStateMaps(record);
+                monitorOnlyRecord = transitionToMonitorOnlyCleanupRecord(jobId, record);
+            } else if (!isCleanupOwnedByCurrentJob(currentJobInfo, jobId, record)) {
+                removePendingJobCleanupRecord(jobId, record);
+            } else if (!runningJobInfoIMap.remove(jobId, currentJobInfo)) {
+                JobInfo latestJobInfo = runningJobInfoIMap.get(jobId);
+                if (latestJobInfo == null) {
+                    cleanupPendingJobStateMaps(record);
+                    monitorOnlyRecord = transitionToMonitorOnlyCleanupRecord(jobId, record);
+                } else if (!Objects.equals(
+                        latestJobInfo.getInitializationTimestamp(),
+                        record.getOwnerInitializationTimestamp())) {
+                    removePendingJobCleanupRecord(jobId, record);
+                }
+            } else {
+                cleanupPendingJobStateMaps(record);
+                monitorOnlyRecord = transitionToMonitorOnlyCleanupRecord(jobId, record);
+            }
+        } finally {
+            if (locked) {
+                pendingJobCleanupIMap.unlock(jobId);
+            }
         }
 
-        cleanupPendingJobStateMaps(record);
-        removePendingJobCleanupRecord(jobId, record);
+        if (monitorOnlyRecord != null
+                && ensureTerminalCheckpointMonitorCleanup(jobId, monitorOnlyRecord)) {
+            removePendingJobCleanupRecord(jobId, monitorOnlyRecord);
+        }
+    }
+
+    private boolean isMonitorOnlyCleanupRecord(JobCleanupRecord record) {
+        return (record.getStateKeys() == null || record.getStateKeys().isEmpty())
+                && (record.getTimestampKeys() == null || record.getTimestampKeys().isEmpty());
+    }
+
+    private JobCleanupRecord createMonitorOnlyCleanupRecord(JobCleanupRecord record) {
+        return new JobCleanupRecord(
+                record.getOwnerInitializationTimestamp(),
+                record.getFinalStatus(),
+                new LinkedHashSet<>(),
+                new LinkedHashSet<>(),
+                record.getCreateTimeMillis());
+    }
+
+    private JobCleanupRecord transitionToMonitorOnlyCleanupRecord(
+            long jobId, JobCleanupRecord record) {
+        if (seaTunnelServer == null || seaTunnelServer.getCheckpointMonitorService() == null) {
+            removePendingJobCleanupRecord(jobId, record);
+            return null;
+        }
+        JobCleanupRecord monitorOnly = createMonitorOnlyCleanupRecord(record);
+        try {
+            if (pendingJobCleanupIMap.replace(jobId, record, monitorOnly)) {
+                return monitorOnly;
+            }
+        } catch (Exception e) {
+            logger.warning(
+                    String.format(
+                            "Replace pending job cleanup record with monitor-only record failed for job %s: %s",
+                            jobId, ExceptionUtils.getMessage(e)),
+                    e);
+        }
+        return null;
+    }
+
+    private boolean ensureTerminalCheckpointMonitorCleanup(long jobId, JobCleanupRecord record) {
+        if (seaTunnelServer == null || seaTunnelServer.getCheckpointMonitorService() == null) {
+            return true;
+        }
+        return seaTunnelServer
+                .getCheckpointMonitorService()
+                .ensureTerminalCleanup(
+                        jobId,
+                        record.getOwnerInitializationTimestamp(),
+                        record.getFinalStatus(),
+                        record.getCreateTimeMillis());
     }
 
     private void removePendingJobCleanupRecord(long jobId, JobCleanupRecord record) {
@@ -1139,13 +1248,17 @@ public class CoordinatorService {
                     String.format("Job id %s restore failed, can not get job state", jobId), e);
         }
         if (jobState == null) {
-            runningJobInfoIMap.remove(jobId);
+            runningJobInfoIMap.remove(jobId, jobInfo);
             return;
         }
         if (jobState instanceof JobStatus && ((JobStatus) jobState).isEndState()) {
             JobCleanupRecord cleanupRecord =
                     pendingJobCleanupIMap != null ? pendingJobCleanupIMap.get(jobId) : null;
-            if (cleanupRecord != null) {
+            if (cleanupRecord != null
+                    && !isMonitorOnlyCleanupRecord(cleanupRecord)
+                    && Objects.equals(
+                            cleanupRecord.getOwnerInitializationTimestamp(),
+                            jobInfo.getInitializationTimestamp())) {
                 schedulePendingJobCleanup(jobId, cleanupRecord);
             } else {
                 cleanupTerminalZombieJob(jobId, jobInfo, (JobStatus) jobState);
@@ -1189,18 +1302,65 @@ public class CoordinatorService {
     }
 
     private void cleanupTerminalZombieJob(long jobId, JobInfo jobInfo, JobStatus finalStatus) {
-        JobImmutableInformation jobImmutableInformation = restoreJobImmutableInformation(jobInfo);
-        cleanupTerminalZombieCheckpointIfNecessary(jobId, jobImmutableInformation, finalStatus);
-        persistTerminalZombieHistoryIfNecessary(jobId, jobImmutableInformation, finalStatus);
-        cleanupPendingJobStateMaps(createTerminalZombieCleanupRecord(jobId, jobInfo, finalStatus));
-        runningJobInfoIMap.remove(jobId);
+        IMap<Long, JobCleanupRecord> cleanupIMap = pendingJobCleanupIMap;
+        boolean locked = false;
+        try {
+            if (cleanupIMap != null) {
+                cleanupIMap.lock(jobId);
+                locked = true;
+            }
+            JobInfo currentJobInfo = runningJobInfoIMap.get(jobId);
+            if (currentJobInfo == null
+                    || !Objects.equals(
+                            currentJobInfo.getInitializationTimestamp(),
+                            jobInfo.getInitializationTimestamp())) {
+                return;
+            }
+            Object latestJobState = runningJobStateIMap.get(jobId);
+            if (!(latestJobState instanceof JobStatus)
+                    || !((JobStatus) latestJobState).isEndState()) {
+                return;
+            }
+            JobCleanupRecord currentCleanupRecord =
+                    cleanupIMap != null ? cleanupIMap.get(jobId) : null;
+            if (currentCleanupRecord != null
+                    && !isMonitorOnlyCleanupRecord(currentCleanupRecord)
+                    && Objects.equals(
+                            currentCleanupRecord.getOwnerInitializationTimestamp(),
+                            currentJobInfo.getInitializationTimestamp())) {
+                schedulePendingJobCleanup(jobId, currentCleanupRecord);
+                return;
+            }
+            JobStatus latestFinalStatus = (JobStatus) latestJobState;
+            JobImmutableInformation jobImmutableInformation =
+                    restoreJobImmutableInformation(currentJobInfo);
+            boolean monitorCleaned =
+                    cleanupTerminalZombieCheckpointIfNecessary(
+                            jobId,
+                            currentJobInfo.getInitializationTimestamp(),
+                            jobImmutableInformation,
+                            latestFinalStatus);
+            persistTerminalZombieHistoryIfNecessary(
+                    jobId, jobImmutableInformation, latestFinalStatus);
+            JobCleanupRecord zombieRecord =
+                    createTerminalZombieCleanupRecord(jobId, currentJobInfo, latestFinalStatus);
+            cleanupPendingJobStateMaps(zombieRecord);
+            if (!monitorCleaned && cleanupIMap != null) {
+                cleanupIMap.put(jobId, createMonitorOnlyCleanupRecord(zombieRecord));
+            }
+            runningJobInfoIMap.remove(jobId, currentJobInfo);
+        } finally {
+            if (locked) {
+                cleanupIMap.unlock(jobId);
+            }
+        }
     }
 
-    private void cleanupPendingJobStateForRestore(long jobId, JobCleanupRecord record) {
+    private JobCleanupRecord cleanupPendingJobStateForRestore(long jobId, JobCleanupRecord record) {
         removeKeys(runningJobStateIMap, record.getStateKeys());
         removeKeys(runningJobStateTimestampsIMap, record.getTimestampKeys());
-        removePendingJobCleanupRecord(jobId, record);
         runningJobInfoIMap.remove(jobId);
+        return transitionToMonitorOnlyCleanupRecord(jobId, record);
     }
 
     /**
@@ -1446,20 +1606,56 @@ public class CoordinatorService {
                         if (isStartWithSavePoint) {
                             cleanupPendingPipelineCleanupForRestore(jobId);
                         }
-                        JobCleanupRecord pendingCleanupRecord =
-                                pendingJobCleanupIMap != null
-                                        ? pendingJobCleanupIMap.get(jobId)
-                                        : null;
-                        if (pendingCleanupRecord != null
-                                && isCleanupOwnedByCurrentJob(jobId, pendingCleanupRecord)) {
-                            if (isStartWithSavePoint) {
-                                cleanupPendingJobStateForRestore(jobId, pendingCleanupRecord);
-                            } else {
+                        JobCleanupRecord monitorCleanupRecord = null;
+                        long initializationTimestamp = System.currentTimeMillis();
+                        JobInfo candidateJobInfo =
+                                new JobInfo(initializationTimestamp, jobImmutableInformation);
+                        IMap<Long, JobCleanupRecord> cleanupIMap = pendingJobCleanupIMap;
+                        boolean locked = false;
+                        try {
+                            if (cleanupIMap != null) {
+                                cleanupIMap.lock(jobId);
+                                locked = true;
+                                JobCleanupRecord pendingCleanupRecord = cleanupIMap.get(jobId);
+                                if (pendingCleanupRecord != null
+                                        && !isMonitorOnlyCleanupRecord(pendingCleanupRecord)) {
+                                    if (isCleanupOwnedByCurrentJob(jobId, pendingCleanupRecord)) {
+                                        if (isStartWithSavePoint) {
+                                            monitorCleanupRecord =
+                                                    cleanupPendingJobStateForRestore(
+                                                            jobId, pendingCleanupRecord);
+                                        } else {
+                                            throw new JobException(
+                                                    String.format(
+                                                            "The job id %s is waiting for terminal state cleanup, please retry later.",
+                                                            jobId));
+                                        }
+                                    } else if (runningJobInfoIMap.get(jobId) == null) {
+                                        monitorCleanupRecord =
+                                                cleanupPendingJobStateForRestore(
+                                                        jobId, pendingCleanupRecord);
+                                    }
+                                }
+                            }
+                            if (!isStartWithSavePoint
+                                    && getJobHistoryService().getJobMetrics(jobId)
+                                            != JobMetrics.empty()) {
                                 throw new JobException(
                                         String.format(
-                                                "The job id %s is waiting for terminal state cleanup, please retry later.",
+                                                "The job id %s has already been submitted and is not starting with a savepoint.",
                                                 jobId));
                             }
+                            runningJobInfoIMap.put(jobId, candidateJobInfo);
+                            submittedJobInfo = candidateJobInfo;
+                        } finally {
+                            if (locked) {
+                                cleanupIMap.unlock(jobId);
+                            }
+                        }
+                        if (monitorCleanupRecord != null
+                                && ensureTerminalCheckpointMonitorCleanup(
+                                        jobId, monitorCleanupRecord)) {
+                            removePendingJobCleanupRecord(jobId, monitorCleanupRecord);
                         }
 
                         jobMaster =
@@ -1476,18 +1672,6 @@ public class CoordinatorService {
                                         runningJobInfoIMap,
                                         engineConfig,
                                         seaTunnelServer);
-                        if (!isStartWithSavePoint
-                                && getJobHistoryService().getJobMetrics(jobId)
-                                        != JobMetrics.empty()) {
-                            throw new JobException(
-                                    String.format(
-                                            "The job id %s has already been submitted and is not starting with a savepoint.",
-                                            jobId));
-                        }
-                        long initializationTimestamp = System.currentTimeMillis();
-                        submittedJobInfo =
-                                new JobInfo(initializationTimestamp, jobImmutableInformation);
-                        runningJobInfoIMap.put(jobId, submittedJobInfo);
                         jobMaster.init(initializationTimestamp, false);
                         // Initialize the JobMaster and add it to the pendingJobQueue, ensuring that
                         // calling the getJobMaster method does not return NULL when the
@@ -1979,29 +2163,43 @@ public class CoordinatorService {
         return nodeEngine.getSerializationService().toObject(jobInfo.getJobImmutableInformation());
     }
 
-    private void cleanupTerminalZombieCheckpointIfNecessary(
-            long jobId, JobImmutableInformation jobImmutableInformation, JobStatus finalStatus) {
-        if (finalStatus != JobStatus.FINISHED && finalStatus != JobStatus.CANCELED) {
-            return;
+    private boolean cleanupTerminalZombieCheckpointIfNecessary(
+            long jobId,
+            long ownerInitializationTimestamp,
+            JobImmutableInformation jobImmutableInformation,
+            JobStatus finalStatus) {
+        if (finalStatus == null || !finalStatus.isEndState()) {
+            return true;
         }
-        if (isCheckpointEnabled(jobImmutableInformation.getJobConfig())
-                && seaTunnelServer.getCheckpointService() != null) {
-            if (finalStatus == JobStatus.CANCELED
-                    && shouldRetainCheckpointAfterJobCancelled(jobImmutableInformation)) {
-                logger.info(
-                        String.format(
-                                "Job %d has retain-after-job-cancelled enabled, retaining checkpoint data",
-                                jobId));
-            } else {
-                seaTunnelServer
-                        .getCheckpointService()
-                        .getCheckpointStorage()
-                        .deleteCheckpoint(jobId + "");
+        if (finalStatus == JobStatus.FINISHED || finalStatus == JobStatus.CANCELED) {
+            if (isCheckpointEnabled(jobImmutableInformation.getJobConfig())
+                    && seaTunnelServer.getCheckpointService() != null) {
+                if (finalStatus == JobStatus.CANCELED
+                        && shouldRetainCheckpointAfterJobCancelled(jobImmutableInformation)) {
+                    logger.info(
+                            String.format(
+                                    "Job %d has retain-after-job-cancelled enabled, retaining checkpoint data",
+                                    jobId));
+                } else {
+                    seaTunnelServer
+                            .getCheckpointService()
+                            .getCheckpointStorage()
+                            .deleteCheckpoint(jobId + "");
+                }
             }
+            if (seaTunnelServer.getCheckpointMonitorService() != null) {
+                return seaTunnelServer
+                        .getCheckpointMonitorService()
+                        .cleanupJob(jobId, ownerInitializationTimestamp);
+            }
+            return true;
         }
         if (seaTunnelServer.getCheckpointMonitorService() != null) {
-            seaTunnelServer.getCheckpointMonitorService().cleanupJob(jobId);
+            return seaTunnelServer
+                    .getCheckpointMonitorService()
+                    .expireJob(jobId, ownerInitializationTimestamp);
         }
+        return true;
     }
 
     private boolean shouldRetainCheckpointAfterJobCancelled(

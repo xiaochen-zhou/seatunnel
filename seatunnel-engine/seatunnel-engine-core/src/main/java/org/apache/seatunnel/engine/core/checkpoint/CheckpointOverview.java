@@ -26,8 +26,12 @@ import java.util.Map;
 @Data
 public class CheckpointOverview implements Serializable {
 
+    private static final long serialVersionUID = 5236616083406089488L;
+
     private long jobId;
     private long updatedAt;
+    private long ownerInitializationTimestamp;
+    private long expireAtMillis;
     private final Map<Integer, PipelineCheckpointOverview> pipelines = new HashMap<>();
 
     public CheckpointOverview(long jobId) {

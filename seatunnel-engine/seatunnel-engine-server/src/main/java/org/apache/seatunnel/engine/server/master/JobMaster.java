@@ -1126,6 +1126,10 @@ public class JobMaster {
         return new PassiveCompletableFuture<>(jobMasterCompleteFuture);
     }
 
+    public long getInitializationTimestamp() {
+        return initializationTimestamp;
+    }
+
     public JobImmutableInformation getJobImmutableInformation() {
         return jobImmutableInformation;
     }

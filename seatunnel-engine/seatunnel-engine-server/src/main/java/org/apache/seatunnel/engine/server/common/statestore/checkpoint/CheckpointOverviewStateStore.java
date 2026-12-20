@@ -21,6 +21,8 @@ import org.apache.seatunnel.engine.core.checkpoint.CheckpointOverview;
 import org.apache.seatunnel.engine.core.checkpoint.PipelineCheckpointOverview;
 import org.apache.seatunnel.engine.server.common.statestore.StateStore;
 
+import java.io.Serializable;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -30,6 +32,10 @@ import java.util.function.Consumer;
  * operational and observability-oriented state rather than core failover state.
  */
 public interface CheckpointOverviewStateStore extends StateStore<Long, CheckpointOverview> {
+
+    /** Serializable pipeline updater safe to ship inside distributed entry processors. */
+    interface SerializablePipelineUpdater
+            extends Consumer<PipelineCheckpointOverview>, Serializable {}
 
     /**
      * Updates the overview for the given job and pipeline.
@@ -42,6 +48,77 @@ public interface CheckpointOverviewStateStore extends StateStore<Long, Checkpoin
      * @param updater pipeline-level updater
      */
     void updateOverview(long jobId, int pipelineId, Consumer<PipelineCheckpointOverview> updater);
+
+    /**
+     * Atomically updates a job's overview with execution-round fencing and terminal-TTL
+     * preservation.
+     *
+     * @param jobId job identifier
+     * @param pipelineId pipeline identifier
+     * @param executionRound job execution round ({@code JobMaster#getInitializationTimestamp()}, or
+     *     {@code 0} when unspecified)
+     * @param createIfAbsent whether to create a new overview entry when absent
+     * @param allowTerminalUpdate whether to apply updates when the current round is already marked
+     *     terminal (preserving its remaining TTL)
+     * @param updater serializable pipeline-level updater
+     */
+    default void updateOverview(
+            long jobId,
+            int pipelineId,
+            long executionRound,
+            boolean createIfAbsent,
+            boolean allowTerminalUpdate,
+            SerializablePipelineUpdater updater) {
+        if (!createIfAbsent && !containsKey(jobId)) {
+            return;
+        }
+        updateOverview(jobId, pipelineId, updater);
+    }
+
+    /**
+     * Atomically marks an existing overview entry active for {@code executionRound}, clearing any
+     * terminal deadline and per-entry expiration unless a newer round already owns the entry.
+     */
+    default void startRound(Long jobId, long executionRound) {}
+
+    /**
+     * Marks an existing overview entry for a terminated job to expire after {@code ttl}, clearing
+     * any residual in-progress checkpoint state before applying expiration, or removes it
+     * immediately when {@code ttl <= 0}.
+     *
+     * <p>The default implementation falls back to immediate removal for backends that do not
+     * support per-entry TTL.
+     */
+    default void expire(Long jobId, long ttl, TimeUnit timeUnit) {
+        remove(jobId);
+    }
+
+    /**
+     * Atomically marks an existing overview entry to expire after {@code ttl} if owned by {@code
+     * executionRound} or an older round, clearing residual in-progress state in the same operation.
+     *
+     * <p>When {@code preserveEarlierDeadline} is {@code true} and the entry already has a terminal
+     * deadline, the earlier deadline is retained.
+     */
+    default void expire(
+            Long jobId,
+            long executionRound,
+            long ttl,
+            TimeUnit timeUnit,
+            boolean preserveEarlierDeadline) {
+        if (ttl <= 0L) {
+            remove(jobId, executionRound);
+            return;
+        }
+        expire(jobId, ttl, timeUnit);
+    }
+
+    /**
+     * Atomically removes an overview entry if owned by {@code executionRound} or an older round.
+     */
+    default void remove(Long jobId, long executionRound) {
+        remove(jobId);
+    }
 
     /**
      * Returns the number of jobs currently tracked by the overview store.

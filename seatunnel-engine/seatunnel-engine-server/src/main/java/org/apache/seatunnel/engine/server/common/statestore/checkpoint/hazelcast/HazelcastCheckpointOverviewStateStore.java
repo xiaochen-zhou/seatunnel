@@ -22,6 +22,8 @@ import org.apache.seatunnel.engine.core.checkpoint.PipelineCheckpointOverview;
 import org.apache.seatunnel.engine.server.common.statestore.checkpoint.CheckpointOverviewStateStore;
 
 import com.hazelcast.core.EntryEvent;
+import com.hazelcast.map.EntryProcessor;
+import com.hazelcast.map.ExtendedMapEntry;
 import com.hazelcast.map.IMap;
 import com.hazelcast.map.listener.EntryAddedListener;
 import com.hazelcast.map.listener.EntryExpiredListener;
@@ -36,6 +38,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -80,6 +83,68 @@ public class HazelcastCheckpointOverviewStateStore
     }
 
     @Override
+    public void remove(Long jobId, long executionRound) {
+        Objects.requireNonNull(jobId, "jobId");
+        overviewMap.executeOnKey(
+                jobId, new TerminalCleanupEntryProcessor(executionRound, true, 0L, false));
+    }
+
+    @Override
+    public void expire(Long jobId, long ttl, TimeUnit timeUnit) {
+        Objects.requireNonNull(jobId, "jobId");
+        if (ttl <= 0L) {
+            overviewMap.remove(jobId);
+            return;
+        }
+        Objects.requireNonNull(timeUnit, "timeUnit");
+        expire(jobId, 0L, ttl, timeUnit, false);
+    }
+
+    @Override
+    public void expire(
+            Long jobId,
+            long executionRound,
+            long ttl,
+            TimeUnit timeUnit,
+            boolean preserveEarlierDeadline) {
+        Objects.requireNonNull(jobId, "jobId");
+        if (ttl <= 0L) {
+            remove(jobId, executionRound);
+            return;
+        }
+        Objects.requireNonNull(timeUnit, "timeUnit");
+        long ttlMillis = timeUnit.toMillis(ttl);
+        if (ttlMillis <= 0L) {
+            remove(jobId, executionRound);
+            return;
+        }
+        overviewMap.executeOnKey(
+                jobId,
+                new TerminalCleanupEntryProcessor(
+                        executionRound, false, ttlMillis, preserveEarlierDeadline));
+    }
+
+    @Override
+    public void startRound(Long jobId, long executionRound) {
+        Objects.requireNonNull(jobId, "jobId");
+        overviewMap.executeOnKey(jobId, new StartRoundEntryProcessor(executionRound));
+    }
+
+    private static boolean clearResidualInProgress(CheckpointOverview overview) {
+        boolean modified = false;
+        for (PipelineCheckpointOverview pipeline : overview.getPipelines().values()) {
+            if (pipeline != null
+                    && (pipeline.getCounts().getInProgress() > 0L
+                            || !pipeline.getInProgress().isEmpty())) {
+                pipeline.getCounts().setInProgress(0L);
+                pipeline.getInProgress().clear();
+                modified = true;
+            }
+        }
+        return modified;
+    }
+
+    @Override
     public boolean containsKey(Long jobId) {
         return overviewMap.containsKey(jobId);
     }
@@ -102,11 +167,209 @@ public class HazelcastCheckpointOverviewStateStore
                 (id, overview) -> {
                     CheckpointOverview snapshot =
                             overview == null ? new CheckpointOverview(jobId) : overview;
+                    snapshot.setExpireAtMillis(0L);
                     PipelineCheckpointOverview pipeline = snapshot.getOrCreatePipeline(pipelineId);
                     updater.accept(pipeline);
                     snapshot.setUpdatedAt(System.currentTimeMillis());
                     return snapshot;
                 });
+    }
+
+    @Override
+    public void updateOverview(
+            long jobId,
+            int pipelineId,
+            long executionRound,
+            boolean createIfAbsent,
+            boolean allowTerminalUpdate,
+            SerializablePipelineUpdater updater) {
+        overviewMap.executeOnKey(
+                jobId,
+                new UpdateOverviewEntryProcessor(
+                        jobId,
+                        pipelineId,
+                        executionRound,
+                        createIfAbsent,
+                        allowTerminalUpdate,
+                        updater));
+    }
+
+    private static void setEntryValueWithTtl(
+            Map.Entry<Long, CheckpointOverview> entry, CheckpointOverview value, long ttlMillis) {
+        if (entry instanceof ExtendedMapEntry) {
+            ((ExtendedMapEntry<Long, CheckpointOverview>) entry)
+                    .setValue(value, ttlMillis, TimeUnit.MILLISECONDS);
+        } else {
+            entry.setValue(value);
+        }
+    }
+
+    private static final class UpdateOverviewEntryProcessor
+            implements EntryProcessor<Long, CheckpointOverview, Void> {
+
+        private static final long serialVersionUID = 1L;
+
+        private final long jobId;
+        private final int pipelineId;
+        private final long executionRound;
+        private final boolean createIfAbsent;
+        private final boolean allowTerminalUpdate;
+        private final SerializablePipelineUpdater updater;
+
+        private UpdateOverviewEntryProcessor(
+                long jobId,
+                int pipelineId,
+                long executionRound,
+                boolean createIfAbsent,
+                boolean allowTerminalUpdate,
+                SerializablePipelineUpdater updater) {
+            this.jobId = jobId;
+            this.pipelineId = pipelineId;
+            this.executionRound = executionRound;
+            this.createIfAbsent = createIfAbsent;
+            this.allowTerminalUpdate = allowTerminalUpdate;
+            this.updater = updater;
+        }
+
+        @Override
+        public Void process(Map.Entry<Long, CheckpointOverview> entry) {
+            CheckpointOverview overview = entry.getValue();
+            long now = System.currentTimeMillis();
+            if (overview == null) {
+                if (!createIfAbsent) {
+                    return null;
+                }
+                overview = new CheckpointOverview(jobId);
+                overview.setOwnerInitializationTimestamp(executionRound);
+                overview.setExpireAtMillis(0L);
+                updater.accept(overview.getOrCreatePipeline(pipelineId));
+                overview.setUpdatedAt(now);
+                setEntryValueWithTtl(entry, overview, 0L);
+                return null;
+            }
+
+            long currentRound = overview.getOwnerInitializationTimestamp();
+            if (executionRound > 0L && currentRound > executionRound) {
+                return null;
+            }
+
+            if (executionRound > 0L && executionRound > currentRound) {
+                overview.setOwnerInitializationTimestamp(executionRound);
+                overview.setExpireAtMillis(0L);
+            } else if (overview.getExpireAtMillis() > 0L) {
+                if (!allowTerminalUpdate) {
+                    return null;
+                }
+                long remainingMillis = overview.getExpireAtMillis() - now;
+                if (remainingMillis <= 0L) {
+                    entry.setValue(null);
+                    return null;
+                }
+                updater.accept(overview.getOrCreatePipeline(pipelineId));
+                overview.setUpdatedAt(now);
+                setEntryValueWithTtl(entry, overview, remainingMillis);
+                return null;
+            }
+
+            if (executionRound > 0L && currentRound == 0L) {
+                overview.setOwnerInitializationTimestamp(executionRound);
+            }
+            updater.accept(overview.getOrCreatePipeline(pipelineId));
+            overview.setUpdatedAt(now);
+            setEntryValueWithTtl(entry, overview, 0L);
+            return null;
+        }
+    }
+
+    private static final class StartRoundEntryProcessor
+            implements EntryProcessor<Long, CheckpointOverview, Void> {
+
+        private static final long serialVersionUID = 1L;
+
+        private final long executionRound;
+
+        private StartRoundEntryProcessor(long executionRound) {
+            this.executionRound = executionRound;
+        }
+
+        @Override
+        public Void process(Map.Entry<Long, CheckpointOverview> entry) {
+            CheckpointOverview overview = entry.getValue();
+            if (overview == null) {
+                return null;
+            }
+            if (executionRound > 0L
+                    && overview.getOwnerInitializationTimestamp() > executionRound) {
+                return null;
+            }
+            if (executionRound > 0L) {
+                overview.setOwnerInitializationTimestamp(executionRound);
+            }
+            overview.setExpireAtMillis(0L);
+            overview.setUpdatedAt(System.currentTimeMillis());
+            setEntryValueWithTtl(entry, overview, 0L);
+            return null;
+        }
+    }
+
+    private static final class TerminalCleanupEntryProcessor
+            implements EntryProcessor<Long, CheckpointOverview, Void> {
+
+        private static final long serialVersionUID = 1L;
+
+        private final long executionRound;
+        private final boolean removeImmediately;
+        private final long ttlMillis;
+        private final boolean preserveEarlierDeadline;
+
+        private TerminalCleanupEntryProcessor(
+                long executionRound,
+                boolean removeImmediately,
+                long ttlMillis,
+                boolean preserveEarlierDeadline) {
+            this.executionRound = executionRound;
+            this.removeImmediately = removeImmediately;
+            this.ttlMillis = ttlMillis;
+            this.preserveEarlierDeadline = preserveEarlierDeadline;
+        }
+
+        @Override
+        public Void process(Map.Entry<Long, CheckpointOverview> entry) {
+            CheckpointOverview overview = entry.getValue();
+            if (overview == null) {
+                return null;
+            }
+            if (executionRound > 0L
+                    && overview.getOwnerInitializationTimestamp() > executionRound) {
+                return null;
+            }
+            if (removeImmediately || ttlMillis <= 0L) {
+                entry.setValue(null);
+                return null;
+            }
+            long now = System.currentTimeMillis();
+            boolean clearedInProgress = clearResidualInProgress(overview);
+            long targetExpireAt = now + ttlMillis;
+            long existingExpireAt = overview.getExpireAtMillis();
+            if (preserveEarlierDeadline && existingExpireAt > 0L) {
+                if (!clearedInProgress && existingExpireAt <= targetExpireAt) {
+                    return null;
+                }
+                targetExpireAt = Math.min(existingExpireAt, targetExpireAt);
+            }
+            long remainingMillis = targetExpireAt - now;
+            if (remainingMillis <= 0L) {
+                entry.setValue(null);
+                return null;
+            }
+            if (executionRound > 0L && overview.getOwnerInitializationTimestamp() == 0L) {
+                overview.setOwnerInitializationTimestamp(executionRound);
+            }
+            overview.setExpireAtMillis(targetExpireAt);
+            overview.setUpdatedAt(now);
+            setEntryValueWithTtl(entry, overview, remainingMillis);
+            return null;
+        }
     }
 
     @Override
