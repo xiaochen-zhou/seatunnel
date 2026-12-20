@@ -51,12 +51,18 @@ public class TaskStatistics implements Serializable {
         checkNotNull(subtask, "Subtask stats");
         int subtaskIndex = subtask.getSubtaskIndex();
 
-        if (subtaskIndex < 0 || subtaskIndex >= subtaskStats.size()) {
+        if (subtaskIndex < 0) {
+            return false;
+        }
+        // Each TaskStatistics entry may track a single subtask keyed by its unique taskID
+        // (parallelism == 1) whose logical taskIndex is >= 1.
+        int slotIndex = subtaskStats.size() == 1 ? 0 : subtaskIndex;
+        if (slotIndex >= subtaskStats.size()) {
             return false;
         }
 
-        if (subtaskStats.get(subtaskIndex) == null) {
-            subtaskStats.set(subtaskIndex, subtask);
+        if (subtaskStats.get(slotIndex) == null) {
+            subtaskStats.set(slotIndex, subtask);
             numAcknowledgedSubtasks++;
             latestAckedSubtaskStatistics = subtask;
             return true;
