@@ -26,8 +26,10 @@ import org.apache.seatunnel.engine.server.telemetry.metrics.entity.RequestSlotOp
 import com.hazelcast.cluster.Address;
 import com.hazelcast.internal.services.MembershipServiceEvent;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 
 /**
@@ -217,4 +219,15 @@ public interface ResourceManager {
      *     these statistics do not represent platform container or pod allocation
      */
     RequestSlotOperationStats getRequestSlotOperationStats();
+
+    /**
+     * Returns the job IDs currently performing an in-flight slot allocation request on this master.
+     *
+     * <p>Used by master-side orphan slot reconciliation to skip slots belonging to jobs whose
+     * newly-assigned slots may not yet have been persisted to {@code ownedSlotProfilesIMap} or
+     * {@code preApplyResourceFutures}.
+     */
+    default Set<Long> getInFlightAllocationJobIds() {
+        return Collections.emptySet();
+    }
 }

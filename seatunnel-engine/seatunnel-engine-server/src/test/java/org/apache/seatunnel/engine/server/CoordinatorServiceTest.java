@@ -791,6 +791,9 @@ public class CoordinatorServiceTest {
         ReflectionUtils.getField(coordinatorService, "pipelineCleanupScheduler")
                 .map(ScheduledExecutorService.class::cast)
                 .ifPresent(this::shutdownScheduler);
+        ReflectionUtils.getField(coordinatorService, "orphanSlotReconcileScheduler")
+                .map(ScheduledExecutorService.class::cast)
+                .ifPresent(this::shutdownScheduler);
         Assertions.assertFalse(
                 getCoordinatorExecutor(coordinatorService).isShutdown(),
                 "Coordinator test scheduler cleanup must not shut down the coordinator executor");
