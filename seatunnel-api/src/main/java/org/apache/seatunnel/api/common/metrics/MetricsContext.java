@@ -17,6 +17,8 @@
 
 package org.apache.seatunnel.api.common.metrics;
 
+import java.util.function.Supplier;
+
 public interface MetricsContext {
 
     /**
@@ -54,4 +56,66 @@ public interface MetricsContext {
      * @return the registered meter
      */
     <M extends Meter> M meter(String name, M meter);
+
+    /**
+     * Registers a {@link Gauge} with SeaTunnel.
+     *
+     * @param name name of the gauge
+     * @param gauge gauge to register
+     * @param <T> numeric value type
+     * @return the registered gauge
+     */
+    default <T extends Number> Gauge<T> gauge(String name, Gauge<T> gauge) {
+        return gauge;
+    }
+
+    /**
+     * Registers a {@link Gauge} backed by a live {@link Supplier} with {@link Unit#COUNT}.
+     *
+     * @param name name of the gauge
+     * @param supplier supplier returning the current value
+     * @param <T> numeric value type
+     * @return the registered gauge
+     */
+    default <T extends Number> Gauge<T> gauge(String name, Supplier<T> supplier) {
+        return gauge(name, Unit.COUNT, supplier);
+    }
+
+    /**
+     * Registers a {@link Gauge} backed by a live {@link Supplier} with the given {@link Unit}.
+     *
+     * @param name name of the gauge
+     * @param unit metric unit
+     * @param supplier supplier returning the current value
+     * @param <T> numeric value type
+     * @return the registered gauge
+     */
+    default <T extends Number> Gauge<T> gauge(String name, Unit unit, Supplier<T> supplier) {
+        Unit resolvedUnit = unit == null ? Unit.COUNT : unit;
+        Gauge<T> gauge =
+                new Gauge<T>() {
+                    @Override
+                    public T getValue() {
+                        return supplier.get();
+                    }
+
+                    @Override
+                    public String name() {
+                        return name;
+                    }
+
+                    @Override
+                    public Unit unit() {
+                        return resolvedUnit;
+                    }
+                };
+        return gauge(name, gauge);
+    }
+
+    /**
+     * Unregisters a previously registered metric by name.
+     *
+     * @param name metric name to remove
+     */
+    default void unregister(String name) {}
 }

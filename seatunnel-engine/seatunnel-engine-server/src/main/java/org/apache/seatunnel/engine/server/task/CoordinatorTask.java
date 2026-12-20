@@ -29,6 +29,9 @@ public abstract class CoordinatorTask extends AbstractTask {
     private static final long serialVersionUID = -3957168748281681077L;
 
     private SeaTunnelMetricsContext metricsContext;
+    private transient String connectorRole;
+    private transient String connectorName;
+    private transient String subtaskIndex;
 
     public CoordinatorTask(long jobID, TaskLocation taskID) {
         super(jobID, taskID);
@@ -40,6 +43,13 @@ public abstract class CoordinatorTask extends AbstractTask {
         metricsContext = getExecutionContext().getOrCreateMetricsContext(taskLocation);
     }
 
+    protected void setConnectorMetricTags(
+            String connectorRole, String connectorName, String subtaskIndex) {
+        this.connectorRole = connectorRole;
+        this.connectorName = connectorName;
+        this.subtaskIndex = subtaskIndex;
+    }
+
     @Override
     public SeaTunnelMetricsContext getMetricsContext() {
         return metricsContext;
@@ -49,11 +59,22 @@ public abstract class CoordinatorTask extends AbstractTask {
     public void provideDynamicMetrics(
             MetricDescriptor descriptor, MetricsCollectionContext context) {
         if (null != metricsContext) {
-            metricsContext.provideDynamicMetrics(
+            MetricDescriptor metricDescriptor =
                     descriptor
                             .copy()
-                            .withTag(MetricTags.TASK_NAME, this.getClass().getSimpleName()),
-                    context);
+                            .withTag(MetricTags.TASK_NAME, this.getClass().getSimpleName());
+            if (connectorRole != null) {
+                metricDescriptor =
+                        metricDescriptor.withTag(MetricTags.CONNECTOR_ROLE, connectorRole);
+            }
+            if (connectorName != null) {
+                metricDescriptor =
+                        metricDescriptor.withTag(MetricTags.CONNECTOR_NAME, connectorName);
+            }
+            if (subtaskIndex != null) {
+                metricDescriptor = metricDescriptor.withTag(MetricTags.SUBTASK_INDEX, subtaskIndex);
+            }
+            metricsContext.provideDynamicMetrics(metricDescriptor, context);
         }
     }
 }

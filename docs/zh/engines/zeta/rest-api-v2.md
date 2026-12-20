@@ -1911,6 +1911,81 @@ Checkpoint 信息字段：
 
 ------------------------------------------------------------------------------------------
 
+### 获取作业连接器指标（Source / Sink 通用与特有指标）
+
+<details>
+ <summary><code>GET</code> <code><b>/jobs/metrics/:jobId</b></code> <code>(按 Source / Sink 连接器及 subtask 维度返回作业指标，包含连接器特有指标，如 Paimon Compaction / WriterBuffer / Commit / Scan 指标)</code></summary>
+
+#### 查询参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `role` | 可选过滤条件：`source` 或 `sink`。不传时同时返回 `sources` 和 `sinks`。 |
+| `prefix` | 可选指标名前缀过滤（例如 `paimon.compaction.`）。 |
+
+#### 响应示例
+
+```json
+{
+  "jobId": "123456",
+  "sources": [
+    {
+      "name": "pipeline-1 [Source[0]-Paimon]",
+      "subtasks": [
+        {
+          "subtask": "enumerator",
+          "metrics": {
+            "paimon.scan.lastScanDuration#db.src": 42,
+            "paimon.scan.lastScannedManifests#db.src": 3
+          }
+        },
+        {
+          "subtask": "0",
+          "metrics": {
+            "SourceReceivedCount": 10000,
+            "SourceReceivedBytes": 2048000
+          }
+        }
+      ]
+    }
+  ],
+  "sinks": [
+    {
+      "name": "pipeline-1 [Sink[0]-Paimon]",
+      "subtasks": [
+        {
+          "subtask": "0",
+          "metrics": {
+            "SinkWriteCount": 5000,
+            "paimon.compaction.maxLevel0FileCount#db.dst": 8,
+            "paimon.compaction.compactionThreadBusy#db.dst": 0.35,
+            "paimon.writerBuffer.usedWriteBufferSizeByte#db.dst": 67108864
+          }
+        },
+        {
+          "subtask": "committer",
+          "metrics": {
+            "paimon.commit.lastCommitDuration#db.dst": 310,
+            "paimon.commit.lastTableFilesAdded#db.dst": 6
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+</details>
+
+#### 字段说明
+
+| 字段 | 说明 |
+| --- | --- |
+| `jobId` | 作业 ID。 |
+| `sources` | Source 连接器列表，按 `subtask`（`enumerator` 或从 `0` 开始的子任务索引）返回指标明细。 |
+| `sinks` | Sink 连接器列表，按 `subtask`（从 `0` 开始的子任务索引或 `committer`）返回指标明细。 |
+
+------------------------------------------------------------------------------------------
+
 ### 获取作业实时可观测性指标（内存时序，realtime）
 
 > 该组接口用于 Web UI 的“实时指标”展示，不依赖 Telemetry，不会落盘，只保留最近 N 分钟的内存 bucket。

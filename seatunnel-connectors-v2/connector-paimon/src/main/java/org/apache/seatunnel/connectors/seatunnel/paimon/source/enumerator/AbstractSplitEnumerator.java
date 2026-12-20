@@ -24,11 +24,13 @@ import org.apache.seatunnel.api.source.SourceSplitEnumerator;
 import org.apache.seatunnel.common.constants.JobMode;
 import org.apache.seatunnel.common.utils.HashUtils;
 import org.apache.seatunnel.common.utils.SeaTunnelException;
+import org.apache.seatunnel.connectors.seatunnel.paimon.metrics.SeaTunnelPaimonMetricRegistry;
 import org.apache.seatunnel.connectors.seatunnel.paimon.source.PaimonSourceSplit;
 import org.apache.seatunnel.connectors.seatunnel.paimon.source.PaimonSourceSplitGenerator;
 import org.apache.seatunnel.connectors.seatunnel.paimon.source.PaimonSourceState;
 
 import org.apache.paimon.table.source.EndOfScanException;
+import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
@@ -70,6 +72,8 @@ public abstract class AbstractSplitEnumerator
 
     protected final Object stateLock = new Object();
     private final Map<String, TableScan> tableScans = new HashMap<>();
+
+    private final List<SeaTunnelPaimonMetricRegistry> metricRegistries = new LinkedList<>();
 
     private final int splitMaxNum;
 
@@ -123,6 +127,15 @@ public abstract class AbstractSplitEnumerator
                             JobMode.BATCH.equals(jobMode)
                                     ? readBuilder.newScan()
                                     : readBuilder.newStreamScan();
+                    if (scan instanceof InnerTableScan
+                            && context != null
+                            && context.getMetricsContext() != null) {
+                        SeaTunnelPaimonMetricRegistry registry =
+                                new SeaTunnelPaimonMetricRegistry(
+                                        context.getMetricsContext(), tableId, false);
+                        ((InnerTableScan) scan).withMetricsRegistry(registry);
+                        metricRegistries.add(registry);
+                    }
                     tableScans.put(tableId, scan);
                     Long tableSnapshotId =
                             this.nextSnapshotIds.isEmpty()
@@ -146,6 +159,10 @@ public abstract class AbstractSplitEnumerator
 
     @Override
     public void close() throws IOException {
+        for (SeaTunnelPaimonMetricRegistry registry : metricRegistries) {
+            registry.close();
+        }
+        metricRegistries.clear();
         if (Objects.nonNull(executorService) && !executorService.isShutdown()) {
             executorService.shutdown();
         }

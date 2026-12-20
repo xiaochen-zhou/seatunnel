@@ -46,10 +46,15 @@ public class MultiTableSinkAggregatedCommitter
 
     @Override
     public void init() {
-        initResourceManager();
+        initResourceManager(null);
     }
 
-    private void initResourceManager() {
+    @Override
+    public void init(Context context) {
+        initResourceManager(context);
+    }
+
+    private void initResourceManager(Context context) {
         for (String tableIdentifier : aggCommitters.keySet()) {
             SinkAggregatedCommitter<?, ?> aggCommitter = aggCommitters.get(tableIdentifier);
             if (!(aggCommitter instanceof SupportMultiTableSinkAggregatedCommitter)) {
@@ -61,7 +66,11 @@ public class MultiTableSinkAggregatedCommitter
             break;
         }
         for (SinkAggregatedCommitter<?, ?> aggCommitter : aggCommitters.values()) {
-            aggCommitter.init();
+            if (context != null) {
+                aggCommitter.init(context);
+            } else {
+                aggCommitter.init();
+            }
             if (resourceManager != null) {
                 ((SupportMultiTableSinkAggregatedCommitter<?>) aggCommitter)
                         .setMultiTableResourceManager(resourceManager, 0);

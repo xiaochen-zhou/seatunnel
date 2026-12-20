@@ -1937,6 +1937,81 @@ Checkpoint metadata fields:
 
 ------------------------------------------------------------------------------------------
 
+### Get Job Connector Metrics
+
+<details>
+ <summary><code>GET</code> <code><b>/jobs/metrics/:jobId</b></code> <code>(Return source and sink connector metrics for a job, including connector-specific metrics per subtask.)</code></summary>
+
+#### Query Parameters
+
+| Name | Description |
+| --- | --- |
+| `role` | Optional filter: `source` or `sink`. When omitted, both `sources` and `sinks` are returned. |
+| `prefix` | Optional metric name prefix filter (for example `paimon.compaction.`). |
+
+#### Response Example
+
+```json
+{
+  "jobId": "123456",
+  "sources": [
+    {
+      "name": "pipeline-1 [Source[0]-Paimon]",
+      "subtasks": [
+        {
+          "subtask": "enumerator",
+          "metrics": {
+            "paimon.scan.lastScanDuration#db.src": 42,
+            "paimon.scan.lastScannedManifests#db.src": 3
+          }
+        },
+        {
+          "subtask": "0",
+          "metrics": {
+            "SourceReceivedCount": 10000,
+            "SourceReceivedBytes": 2048000
+          }
+        }
+      ]
+    }
+  ],
+  "sinks": [
+    {
+      "name": "pipeline-1 [Sink[0]-Paimon]",
+      "subtasks": [
+        {
+          "subtask": "0",
+          "metrics": {
+            "SinkWriteCount": 5000,
+            "paimon.compaction.maxLevel0FileCount#db.dst": 8,
+            "paimon.compaction.compactionThreadBusy#db.dst": 0.35,
+            "paimon.writerBuffer.usedWriteBufferSizeByte#db.dst": 67108864
+          }
+        },
+        {
+          "subtask": "committer",
+          "metrics": {
+            "paimon.commit.lastCommitDuration#db.dst": 310,
+            "paimon.commit.lastTableFilesAdded#db.dst": 6
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+</details>
+
+#### Field Description
+
+| Field | Description |
+| --- | --- |
+| `jobId` | Job ID. |
+| `sources` | List of source connectors with their per-subtask metrics (`subtask` is `enumerator` or a 0-based subtask index). |
+| `sinks` | List of sink connectors with their per-subtask metrics (`subtask` is a 0-based subtask index or `committer`). |
+
+------------------------------------------------------------------------------------------
+
 ### Get Job Realtime Observability Metrics
 
 These APIs are used by the Web UI realtime metrics view. They do not depend on Telemetry and do not write historical data to disk. The master only keeps recent in-memory buckets.
