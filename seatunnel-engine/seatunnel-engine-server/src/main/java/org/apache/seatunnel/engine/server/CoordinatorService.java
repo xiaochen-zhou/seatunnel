@@ -1981,26 +1981,30 @@ public class CoordinatorService {
 
     private void cleanupTerminalZombieCheckpointIfNecessary(
             long jobId, JobImmutableInformation jobImmutableInformation, JobStatus finalStatus) {
-        if (finalStatus != JobStatus.FINISHED && finalStatus != JobStatus.CANCELED) {
+        if (finalStatus == null || !finalStatus.isEndState()) {
             return;
         }
-        if (isCheckpointEnabled(jobImmutableInformation.getJobConfig())
-                && seaTunnelServer.getCheckpointService() != null) {
-            if (finalStatus == JobStatus.CANCELED
-                    && shouldRetainCheckpointAfterJobCancelled(jobImmutableInformation)) {
-                logger.info(
-                        String.format(
-                                "Job %d has retain-after-job-cancelled enabled, retaining checkpoint data",
-                                jobId));
-            } else {
-                seaTunnelServer
-                        .getCheckpointService()
-                        .getCheckpointStorage()
-                        .deleteCheckpoint(jobId + "");
+        if (finalStatus == JobStatus.FINISHED || finalStatus == JobStatus.CANCELED) {
+            if (isCheckpointEnabled(jobImmutableInformation.getJobConfig())
+                    && seaTunnelServer.getCheckpointService() != null) {
+                if (finalStatus == JobStatus.CANCELED
+                        && shouldRetainCheckpointAfterJobCancelled(jobImmutableInformation)) {
+                    logger.info(
+                            String.format(
+                                    "Job %d has retain-after-job-cancelled enabled, retaining checkpoint data",
+                                    jobId));
+                } else {
+                    seaTunnelServer
+                            .getCheckpointService()
+                            .getCheckpointStorage()
+                            .deleteCheckpoint(jobId + "");
+                }
             }
-        }
-        if (seaTunnelServer.getCheckpointMonitorService() != null) {
-            seaTunnelServer.getCheckpointMonitorService().cleanupJob(jobId);
+            if (seaTunnelServer.getCheckpointMonitorService() != null) {
+                seaTunnelServer.getCheckpointMonitorService().cleanupJob(jobId);
+            }
+        } else if (seaTunnelServer.getCheckpointMonitorService() != null) {
+            seaTunnelServer.getCheckpointMonitorService().expireJob(jobId);
         }
     }
 

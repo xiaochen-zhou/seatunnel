@@ -36,6 +36,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -77,6 +78,58 @@ public class HazelcastCheckpointOverviewStateStore
     @Override
     public void remove(Long jobId) {
         overviewMap.remove(jobId);
+    }
+
+    @Override
+    public void expire(Long jobId, long ttl, TimeUnit timeUnit) {
+        Objects.requireNonNull(jobId, "jobId");
+        if (ttl <= 0L) {
+            overviewMap.remove(jobId);
+            return;
+        }
+        Objects.requireNonNull(timeUnit, "timeUnit");
+        CheckpointOverview existing = overviewMap.get(jobId);
+        if (existing == null) {
+            return;
+        }
+        if (hasInProgressCheckpoints(existing)) {
+            // Clear residual in-progress state (e.g. a terminal zombie after master failover)
+            // before setTtl(), since computeIfPresent()/replace() resets the entry TTL to infinite.
+            overviewMap.computeIfPresent(
+                    jobId,
+                    (id, overview) -> {
+                        if (clearResidualInProgress(overview)) {
+                            overview.setUpdatedAt(System.currentTimeMillis());
+                        }
+                        return overview;
+                    });
+        }
+        overviewMap.setTtl(jobId, ttl, timeUnit);
+    }
+
+    private static boolean hasInProgressCheckpoints(CheckpointOverview overview) {
+        for (PipelineCheckpointOverview pipeline : overview.getPipelines().values()) {
+            if (pipeline != null
+                    && (pipeline.getCounts().getInProgress() > 0L
+                            || !pipeline.getInProgress().isEmpty())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean clearResidualInProgress(CheckpointOverview overview) {
+        boolean modified = false;
+        for (PipelineCheckpointOverview pipeline : overview.getPipelines().values()) {
+            if (pipeline != null
+                    && (pipeline.getCounts().getInProgress() > 0L
+                            || !pipeline.getInProgress().isEmpty())) {
+                pipeline.getCounts().setInProgress(0L);
+                pipeline.getInProgress().clear();
+                modified = true;
+            }
+        }
+        return modified;
     }
 
     @Override

@@ -240,7 +240,11 @@ public class SeaTunnelServer
                     ServerConfigOptions.MasterServerConfigOptions
                             .CHECKPOINT_MONITOR_HISTORY_SIZE_WARN_THRESHOLD);
         }
-        checkpointMonitorService = new CheckpointMonitorService(engineContext, monitorHistorySize);
+        checkpointMonitorService =
+                new CheckpointMonitorService(
+                        engineContext,
+                        monitorHistorySize,
+                        seaTunnelConfig.getEngineConfig().getHistoryJobExpireMinutes());
         monitorService = Executors.newSingleThreadScheduledExecutor();
         coordinatorService =
                 new CoordinatorService(

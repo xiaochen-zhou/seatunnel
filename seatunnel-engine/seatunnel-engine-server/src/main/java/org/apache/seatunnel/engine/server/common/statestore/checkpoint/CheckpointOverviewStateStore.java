@@ -21,6 +21,7 @@ import org.apache.seatunnel.engine.core.checkpoint.CheckpointOverview;
 import org.apache.seatunnel.engine.core.checkpoint.PipelineCheckpointOverview;
 import org.apache.seatunnel.engine.server.common.statestore.StateStore;
 
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -42,6 +43,18 @@ public interface CheckpointOverviewStateStore extends StateStore<Long, Checkpoin
      * @param updater pipeline-level updater
      */
     void updateOverview(long jobId, int pipelineId, Consumer<PipelineCheckpointOverview> updater);
+
+    /**
+     * Marks an existing overview entry for a terminated job to expire after {@code ttl}, clearing
+     * any residual in-progress checkpoint state before applying expiration, or removes it
+     * immediately when {@code ttl <= 0}.
+     *
+     * <p>The default implementation falls back to immediate removal for backends that do not
+     * support per-entry TTL.
+     */
+    default void expire(Long jobId, long ttl, TimeUnit timeUnit) {
+        remove(jobId);
+    }
 
     /**
      * Returns the number of jobs currently tracked by the overview store.
