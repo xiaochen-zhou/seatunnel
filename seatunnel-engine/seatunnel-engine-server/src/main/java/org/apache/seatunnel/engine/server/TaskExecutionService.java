@@ -60,6 +60,7 @@ import org.apache.seatunnel.engine.server.telemetry.metrics.entity.ReportMetrics
 
 import org.apache.commons.collections4.CollectionUtils;
 
+import com.hazelcast.cluster.Address;
 import com.hazelcast.instance.impl.NodeState;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
 import com.hazelcast.internal.metrics.MetricDescriptor;
@@ -762,16 +763,30 @@ public class TaskExecutionService implements DynamicMetricsProvider {
         long sleepTime = 1000;
         boolean notifyStateSuccess = false;
         while (isRunning && !notifyStateSuccess) {
-            InvocationFuture<Object> invoke =
-                    nodeEngine
-                            .getOperationService()
-                            .createInvocationBuilder(
-                                    SeaTunnelServer.SERVICE_NAME,
-                                    new NotifyTaskStatusOperation(
-                                            taskGroupLocation, taskExecutionState),
-                                    nodeEngine.getMasterAddress())
-                            .invoke();
+            Address masterAddress = nodeEngine.getMasterAddress();
+            if (masterAddress == null) {
+                logger.warning(
+                        String.format(
+                                "notify the job of the task(%s) status failed because master address is null, retry in %s millis",
+                                taskGroupLocation, sleepTime));
+                try {
+                    Thread.sleep(sleepTime);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    logger.severe("send notify task status interrupted", ex);
+                }
+                continue;
+            }
             try {
+                InvocationFuture<Object> invoke =
+                        nodeEngine
+                                .getOperationService()
+                                .createInvocationBuilder(
+                                        SeaTunnelServer.SERVICE_NAME,
+                                        new NotifyTaskStatusOperation(
+                                                taskGroupLocation, taskExecutionState),
+                                        masterAddress)
+                                .invoke();
                 invoke.get();
                 notifyStateSuccess = true;
             } catch (InterruptedException e) {
@@ -807,6 +822,18 @@ public class TaskExecutionService implements DynamicMetricsProvider {
                         Thread.currentThread().interrupt();
                         logger.severe(e);
                     }
+                }
+            } catch (Exception e) {
+                logger.warning(ExceptionUtils.getMessage(e));
+                logger.warning(
+                        String.format(
+                                "notify the job of the task(%s) status failed, retry in %s millis",
+                                taskGroupLocation, sleepTime));
+                try {
+                    Thread.sleep(sleepTime);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    logger.severe(e);
                 }
             }
         }
@@ -957,16 +984,25 @@ public class TaskExecutionService implements DynamicMetricsProvider {
         long invocationStartNanos = System.nanoTime();
         HashMap<TaskLocation, SeaTunnelMetricsContext> localMetricsMap = collectLocalMetricsMap();
         int payloadTaskCount = localMetricsMap.size();
-        InvocationFuture<Object> invoke =
-                nodeEngine
-                        .getOperationService()
-                        .createInvocationBuilder(
-                                SeaTunnelServer.SERVICE_NAME,
-                                new ReportMetricsOperation(localMetricsMap),
-                                nodeEngine.getMasterAddress())
-                        .invoke();
+        Address masterAddress = nodeEngine.getMasterAddress();
+        if (masterAddress == null) {
+            logger.warning(
+                    String.format(
+                            "Skip updating metrics because master address is null, payloadTaskCount=%d.",
+                            payloadTaskCount));
+            this.printTaskExecutionRuntimeInfo();
+            return;
+        }
 
         try {
+            InvocationFuture<Object> invoke =
+                    nodeEngine
+                            .getOperationService()
+                            .createInvocationBuilder(
+                                    SeaTunnelServer.SERVICE_NAME,
+                                    new ReportMetricsOperation(localMetricsMap),
+                                    masterAddress)
+                            .invoke();
             invoke.get();
             recordReportMetricsOperationSuccess(
                     payloadTaskCount, elapsedMillisSince(invocationStartNanos));
