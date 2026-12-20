@@ -39,6 +39,7 @@ import org.apache.seatunnel.engine.server.rest.servlet.EncryptConfigServlet;
 import org.apache.seatunnel.engine.server.rest.servlet.FinishedJobsServlet;
 import org.apache.seatunnel.engine.server.rest.servlet.HttpServiceStatusServlet;
 import org.apache.seatunnel.engine.server.rest.servlet.JobInfoServlet;
+import org.apache.seatunnel.engine.server.rest.servlet.JobMetricsServlet;
 import org.apache.seatunnel.engine.server.rest.servlet.LoggersServlet;
 import org.apache.seatunnel.engine.server.rest.servlet.MetricsServlet;
 import org.apache.seatunnel.engine.server.rest.servlet.OptionRulesServlet;
@@ -78,6 +79,7 @@ import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_FINI
 import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_GET_ALL_LOG_NAME;
 import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_HTTP_SERVICE_STATUS;
 import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_JOB_INFO;
+import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_JOB_METRICS;
 import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_LOG;
 import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_LOGGERS;
 import static org.apache.seatunnel.engine.server.rest.RestConstant.REST_URL_LOGS;
@@ -261,6 +263,7 @@ public class JettyService {
         ServletHolder httpServiceStatusHolder =
                 new ServletHolder(
                         new HttpServiceStatusServlet(nodeEngine, seaTunnelConfig, server));
+        ServletHolder jobMetricsHolder = new ServletHolder(new JobMetricsServlet(nodeEngine));
 
         context.addServlet(overviewHolder, convertUrlToPath(REST_URL_OVERVIEW));
         context.addServlet(runningJobsHolder, convertUrlToPath(REST_URL_RUNNING_JOBS));
@@ -305,6 +308,7 @@ public class JettyService {
                 checkpointOverviewHolder, convertUrlToPath(REST_URL_CHECKPOINT_OVERVIEW));
         context.addServlet(checkpointHistoryHolder, convertUrlToPath(REST_URL_CHECKPOINT_HISTORY));
         context.addServlet(httpServiceStatusHolder, convertUrlToPath(REST_URL_HTTP_SERVICE_STATUS));
+        context.addServlet(jobMetricsHolder, convertUrlToPath(REST_URL_JOB_METRICS));
 
         server.setHandler(context);
 

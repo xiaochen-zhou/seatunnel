@@ -364,7 +364,10 @@ public abstract class SeaTunnelTask extends AbstractTask {
                                 (SourceAction<?, ?, ?>) f.getAction(),
                                 (SourceConfig) f.getConfig(),
                                 completableFuture,
-                                this.getMetricsContext());
+                                createConnectorMetricsContext(
+                                        "source",
+                                        f.getAction().getName(),
+                                        String.valueOf(indexID)));
                 outputs = flowLifeCycles;
             } else if (f.getAction() instanceof SinkAction) {
                 lifeCycle =
@@ -376,7 +379,8 @@ public abstract class SeaTunnelTask extends AbstractTask {
                                 ((SinkConfig) f.getConfig()).getCommitterTask(),
                                 ((SinkConfig) f.getConfig()).isContainCommitter(),
                                 completableFuture,
-                                this.getMetricsContext());
+                                createConnectorMetricsContext(
+                                        "sink", f.getAction().getName(), String.valueOf(indexID)));
             } else if (f.getAction() instanceof TransformChainAction) {
                 lifeCycle =
                         new TransformFlowLifeCycle<SeaTunnelRow>(
@@ -647,6 +651,11 @@ public abstract class SeaTunnelTask extends AbstractTask {
     @Override
     public SeaTunnelMetricsContext getMetricsContext() {
         return metricsContext;
+    }
+
+    public MetricsContext createConnectorMetricsContext(
+            String connectorRole, String connectorName, String subtaskIndex) {
+        return this.getMetricsContext().scoped(connectorRole, connectorName, subtaskIndex);
     }
 
     @Override

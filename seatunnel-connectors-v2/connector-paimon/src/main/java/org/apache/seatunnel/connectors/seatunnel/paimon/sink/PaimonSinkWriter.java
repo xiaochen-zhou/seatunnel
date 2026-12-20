@@ -39,6 +39,7 @@ import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonHadoopConfi
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonSinkConfig;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorErrorCode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorException;
+import org.apache.seatunnel.connectors.seatunnel.paimon.metrics.SeaTunnelPaimonMetricRegistry;
 import org.apache.seatunnel.connectors.seatunnel.paimon.security.PaimonSecurityContext;
 import org.apache.seatunnel.connectors.seatunnel.paimon.sink.bucket.PaimonBucketAssigner;
 import org.apache.seatunnel.connectors.seatunnel.paimon.sink.bucket.PaimonBucketAssignerFactory;
@@ -124,6 +125,8 @@ public class PaimonSinkWriter
 
     private final Set<PaimonBucketAssigner> bucketAssigners = new HashSet<>();
 
+    private final SeaTunnelPaimonMetricRegistry metricRegistry;
+
     public PaimonSinkWriter(
             Context context,
             ReadonlyConfig readonlyConfig,
@@ -161,6 +164,12 @@ public class PaimonSinkWriter
         this.ioManager =
                 (IOManagerImpl)
                         IOManager.create(splitPaths(paimonSinkConfig.getChangelogTmpPath()));
+        this.metricRegistry =
+                context != null && context.getMetricsContext() != null
+                        ? new SeaTunnelPaimonMetricRegistry(
+                                context.getMetricsContext(),
+                                context.resolveMetricScope(paimonTablePath.getFullName()))
+                        : null;
         this.newTableWrite();
         BucketMode bucketMode = this.paimonTable.bucketMode();
         // https://paimon.apache.org/docs/master/primary-key-table/data-distribution/#dynamic-bucket
@@ -310,7 +319,11 @@ public class PaimonSinkWriter
     private void newTableWrite() {
         TableWrite oldTableWrite = this.tableWrite;
         tableWriteClose(oldTableWrite);
-        this.tableWrite = this.paimonTable.newWrite(commitUser).withIOManager(ioManager);
+        TableWrite write = this.paimonTable.newWrite(commitUser).withIOManager(ioManager);
+        if (this.metricRegistry != null) {
+            write.withMetricRegistry(this.metricRegistry);
+        }
+        this.tableWrite = write;
     }
 
     @Override
@@ -356,6 +369,9 @@ public class PaimonSinkWriter
         } finally {
             committables.clear();
             paimonBucketAssignerFactory.clear(paimonTablePath, taskIndex);
+            if (Objects.nonNull(metricRegistry)) {
+                metricRegistry.close();
+            }
             if (Objects.nonNull(paimonCatalog)) {
                 paimonCatalog.close();
             }

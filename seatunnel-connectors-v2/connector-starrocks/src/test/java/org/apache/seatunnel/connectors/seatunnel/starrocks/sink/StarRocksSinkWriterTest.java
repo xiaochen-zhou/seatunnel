@@ -17,7 +17,10 @@
 
 package org.apache.seatunnel.connectors.seatunnel.starrocks.sink;
 
+import org.apache.seatunnel.api.common.metrics.AbstractMetricsContext;
+import org.apache.seatunnel.api.common.metrics.Gauge;
 import org.apache.seatunnel.api.sink.SinkWriter;
+import org.apache.seatunnel.api.sink.multitablesink.SinkContextProxy;
 import org.apache.seatunnel.api.table.catalog.CatalogTable;
 import org.apache.seatunnel.api.table.catalog.PhysicalColumn;
 import org.apache.seatunnel.api.table.catalog.TableIdentifier;
@@ -45,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -264,5 +268,49 @@ public class StarRocksSinkWriterTest {
                         .build();
         return new StarRocksSinkWriter(
                 context, sinkConfig, tableSchema, TablePath.of("test", "timer_flush"));
+    }
+
+    @Test
+    void shouldRegisterReplicaScopedMetricsAndUnregisterOnClose() throws Exception {
+        class CapturingMetricsContext extends AbstractMetricsContext {
+            Map<String, Gauge<?>> gauges() {
+                return getGauges();
+            }
+        }
+
+        CapturingMetricsContext metricsContext = new CapturingMetricsContext();
+        SinkWriter.Context parent = mock(SinkWriter.Context.class);
+        Mockito.when(parent.getMetricsContext()).thenReturn(metricsContext);
+        Mockito.when(parent.getNumberOfParallelSubtasks()).thenReturn(1);
+
+        StarRocksSinkWriter writer0 = createWriter(new SinkContextProxy(0, 2, parent));
+        StarRocksSinkWriter writer1 = createWriter(new SinkContextProxy(1, 2, parent));
+
+        Assertions.assertTrue(
+                metricsContext
+                        .gauges()
+                        .containsKey("starrocks.sink.bufferedRows#test.timer_flush.replica0"));
+        Assertions.assertTrue(
+                metricsContext
+                        .gauges()
+                        .containsKey("starrocks.sink.bufferedRows#test.timer_flush.replica1"));
+        Assertions.assertTrue(
+                metricsContext
+                        .gauges()
+                        .containsKey(
+                                "starrocks.sink.flushDurationMs.p99#test.timer_flush.replica0"));
+
+        writer0.close();
+        Assertions.assertFalse(
+                metricsContext
+                        .gauges()
+                        .containsKey("starrocks.sink.bufferedRows#test.timer_flush.replica0"));
+        Assertions.assertTrue(
+                metricsContext
+                        .gauges()
+                        .containsKey("starrocks.sink.bufferedRows#test.timer_flush.replica1"));
+
+        writer1.close();
+        Assertions.assertTrue(metricsContext.gauges().isEmpty());
     }
 }

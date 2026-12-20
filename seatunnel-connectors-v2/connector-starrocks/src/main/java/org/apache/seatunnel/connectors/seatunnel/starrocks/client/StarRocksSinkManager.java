@@ -19,6 +19,10 @@ package org.apache.seatunnel.connectors.seatunnel.starrocks.client;
 
 import org.apache.seatunnel.shade.com.google.common.base.Strings;
 
+import org.apache.seatunnel.api.common.metrics.Counter;
+import org.apache.seatunnel.api.common.metrics.Histogram;
+import org.apache.seatunnel.api.common.metrics.MetricsContext;
+import org.apache.seatunnel.api.common.metrics.Unit;
 import org.apache.seatunnel.api.table.catalog.TableSchema;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.config.SinkConfig;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.exception.StarRocksConnectorErrorCode;
@@ -44,24 +48,68 @@ public class StarRocksSinkManager {
      * Snapshot whose outcome is not confirmed yet. Its rows and label must survive failed flush
      * calls so a later retry cannot bypass StarRocks label-based idempotency.
      */
-    private StarRocksFlushTuple pendingFlush;
+    private volatile StarRocksFlushTuple pendingFlush;
 
     private volatile boolean initialize;
     private volatile Exception flushException;
-    private int batchRowCount = 0;
-    private long batchBytesSize = 0;
+    private volatile int batchRowCount = 0;
+    private volatile long batchBytesSize = 0;
+    private volatile long lastFlushDurationMs = 0;
+    private volatile long lastFlushRows = 0;
+    private volatile long lastFlushBytes = 0;
+
+    private Counter flushSuccessCount;
+    private Counter flushFailureCount;
+    private Counter flushRetryCount;
+    private Histogram flushDurationMs;
 
     public StarRocksSinkManager(SinkConfig sinkConfig, TableSchema tableSchema) {
-        this(sinkConfig, tableSchema, new StarRocksStreamLoadVisitor(sinkConfig, tableSchema));
+        this(sinkConfig, tableSchema, (MetricsContext) null);
+    }
+
+    public StarRocksSinkManager(
+            SinkConfig sinkConfig, TableSchema tableSchema, MetricsContext metricsContext) {
+        this(
+                sinkConfig,
+                tableSchema,
+                new StarRocksStreamLoadVisitor(sinkConfig, tableSchema),
+                metricsContext);
     }
 
     StarRocksSinkManager(
             SinkConfig sinkConfig,
             TableSchema tableSchema,
             StarRocksStreamLoadVisitor streamLoadVisitor) {
+        this(sinkConfig, tableSchema, streamLoadVisitor, null);
+    }
+
+    StarRocksSinkManager(
+            SinkConfig sinkConfig,
+            TableSchema tableSchema,
+            StarRocksStreamLoadVisitor streamLoadVisitor,
+            MetricsContext metricsContext) {
         this.sinkConfig = sinkConfig;
         this.batchList = new ArrayList<>();
         starrocksStreamLoadVisitor = streamLoadVisitor;
+        registerMetrics(MetricsContext.orNoop(metricsContext));
+    }
+
+    private void registerMetrics(MetricsContext metrics) {
+        metrics.gauge("bufferedRows", Unit.COUNT, () -> (long) batchRowCount);
+        metrics.gauge("bufferedBytes", Unit.BYTES, () -> batchBytesSize);
+        metrics.gauge("pendingFlushRows", Unit.COUNT, this::pendingFlushRows);
+        metrics.gauge("lastFlushDurationMs", Unit.COUNT, () -> lastFlushDurationMs);
+        metrics.gauge("lastFlushRows", Unit.COUNT, () -> lastFlushRows);
+        metrics.gauge("lastFlushBytes", Unit.BYTES, () -> lastFlushBytes);
+        this.flushSuccessCount = metrics.counter("flushSuccessCount");
+        this.flushFailureCount = metrics.counter("flushFailureCount");
+        this.flushRetryCount = metrics.counter("flushRetryCount");
+        this.flushDurationMs = metrics.histogram("flushDurationMs");
+    }
+
+    private long pendingFlushRows() {
+        StarRocksFlushTuple pending = pendingFlush;
+        return pending == null ? 0L : pending.getRows().size();
     }
 
     private void tryInit() throws IOException {
@@ -114,6 +162,7 @@ public class StarRocksSinkManager {
                             createBatchLabel(), batchBytesSize, new ArrayList<>(batchList));
         }
         StarRocksFlushTuple tuple = pendingFlush;
+        long flushStartNanos = System.nanoTime();
         boolean loadSucceeded = false;
         for (int i = 0; i <= sinkConfig.getMaxRetries(); i++) {
             try {
@@ -131,11 +180,14 @@ public class StarRocksSinkManager {
                 log.warn("Writing records to StarRocks failed, retry times = {}", i, e);
 
                 if (i >= sinkConfig.getMaxRetries()) {
+                    flushFailureCount.inc();
                     throw new StarRocksConnectorException(
                             StarRocksConnectorErrorCode.WRITE_RECORDS_FAILED,
                             "The number of retries was exceeded, writing records to StarRocks failed.",
                             e);
                 }
+
+                flushRetryCount.inc();
 
                 if (e instanceof StarRocksConnectorException
                         && ((StarRocksConnectorException) e).needReCreateLabel()) {
@@ -155,6 +207,7 @@ public class StarRocksSinkManager {
                     Thread.sleep(backoff);
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
+                    flushFailureCount.inc();
                     throw new StarRocksConnectorException(
                             StarRocksConnectorErrorCode.FLUSH_DATA_FAILED,
                             "Interrupted while waiting to retry Stream Load.",
@@ -163,10 +216,17 @@ public class StarRocksSinkManager {
             }
         }
         if (!loadSucceeded) {
+            flushFailureCount.inc();
             throw new StarRocksConnectorException(
                     StarRocksConnectorErrorCode.WRITE_RECORDS_FAILED,
                     "Stream Load did not complete successfully; buffered records were retained.");
         }
+        long elapsedMs = (System.nanoTime() - flushStartNanos) / 1_000_000L;
+        lastFlushDurationMs = elapsedMs;
+        lastFlushRows = tuple.getRows().size();
+        lastFlushBytes = tuple.getBytes();
+        flushSuccessCount.inc();
+        flushDurationMs.update(elapsedMs);
         // Buffered rows can only be released after StarRocks confirms a successful or committed
         // load.
         pendingFlush = null;

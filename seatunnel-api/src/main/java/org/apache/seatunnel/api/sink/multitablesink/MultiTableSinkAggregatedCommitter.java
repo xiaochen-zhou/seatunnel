@@ -35,6 +35,8 @@ import java.util.stream.Collectors;
 public class MultiTableSinkAggregatedCommitter
         implements SinkAggregatedCommitter<MultiTableCommitInfo, MultiTableAggregatedCommitInfo> {
 
+    private static final long serialVersionUID = -4291401057992253261L;
+
     private final Map<String, SinkAggregatedCommitter<?, ?>> aggCommitters;
 
     private transient MultiTableResourceManager resourceManager = null;
@@ -46,10 +48,15 @@ public class MultiTableSinkAggregatedCommitter
 
     @Override
     public void init() {
-        initResourceManager();
+        initResourceManager(null);
     }
 
-    private void initResourceManager() {
+    @Override
+    public void init(Context context) {
+        initResourceManager(context);
+    }
+
+    private void initResourceManager(Context context) {
         for (String tableIdentifier : aggCommitters.keySet()) {
             SinkAggregatedCommitter<?, ?> aggCommitter = aggCommitters.get(tableIdentifier);
             if (!(aggCommitter instanceof SupportMultiTableSinkAggregatedCommitter)) {
@@ -61,7 +68,11 @@ public class MultiTableSinkAggregatedCommitter
             break;
         }
         for (SinkAggregatedCommitter<?, ?> aggCommitter : aggCommitters.values()) {
-            aggCommitter.init();
+            if (context != null) {
+                aggCommitter.init(context);
+            } else {
+                aggCommitter.init();
+            }
             if (resourceManager != null) {
                 ((SupportMultiTableSinkAggregatedCommitter<?>) aggCommitter)
                         .setMultiTableResourceManager(resourceManager, 0);

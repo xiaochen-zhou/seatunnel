@@ -33,6 +33,8 @@ import java.io.Serializable;
 @ToString
 public class TaskLocation implements IdentifiedDataSerializable, Serializable {
 
+    private static final long serialVersionUID = 6110992751648086856L;
+
     private TaskGroupLocation taskGroupLocation;
     private long taskID;
     private int index;
@@ -84,6 +86,10 @@ public class TaskLocation implements IdentifiedDataSerializable, Serializable {
 
     public void setTaskID(long taskID) {
         this.taskID = taskID;
+    }
+
+    public static int extractTaskIndex(long taskID) {
+        return (int) Math.floorMod(taskID, TASK_GROUP_FACTOR);
     }
 
     @Override

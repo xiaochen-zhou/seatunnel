@@ -695,19 +695,20 @@ public abstract class BaseService {
                                 if (!metricName.contains("#")) {
                                     return;
                                 }
+                                Map<String, List<String>> identifiersMap;
+                                if (metricName.startsWith("TableSource")
+                                        || metricName.startsWith("Source")) {
+                                    identifiersMap = tableToSourceIdentifiersMap;
+                                } else if (metricName.startsWith("TableSink")
+                                        || metricName.startsWith("Sink")) {
+                                    identifiersMap = tableToSinkIdentifiersMap;
+                                } else {
+                                    return;
+                                }
                                 try {
                                     String tableName =
                                             TablePath.of(metricName.split("#")[1]).getFullName();
                                     JsonNode metricNode = jobMetricsJson.get(metricName);
-
-                                    Map<String, List<String>> identifiersMap = null;
-                                    if (metricName.startsWith("TableSource")
-                                            || metricName.startsWith("Source")) {
-                                        identifiersMap = tableToSourceIdentifiersMap;
-                                    } else if (metricName.startsWith("TableSink")
-                                            || metricName.startsWith("Sink")) {
-                                        identifiersMap = tableToSinkIdentifiersMap;
-                                    }
 
                                     processMetric(
                                             metricName,

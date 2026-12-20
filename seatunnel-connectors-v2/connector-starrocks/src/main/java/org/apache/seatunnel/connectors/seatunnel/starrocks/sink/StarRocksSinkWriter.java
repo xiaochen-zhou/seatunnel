@@ -17,6 +17,7 @@
 
 package org.apache.seatunnel.connectors.seatunnel.starrocks.sink;
 
+import org.apache.seatunnel.api.common.metrics.MetricsContext;
 import org.apache.seatunnel.api.sink.SinkWriter;
 import org.apache.seatunnel.api.sink.SupportMultiTableSinkWriter;
 import org.apache.seatunnel.api.sink.SupportSchemaEvolutionSinkWriter;
@@ -55,6 +56,7 @@ public class StarRocksSinkWriter extends AbstractSinkWriter<SeaTunnelRow, Void>
     private TableSchema tableSchema;
     private final SinkConfig sinkConfig;
     private final TablePath sinkTablePath;
+    private final MetricsContext.Scope metricScope;
     private final TableSchemaChangeEventDispatcher tableSchemaChangeEventDispatcher =
             new TableSchemaChangeEventDispatcher();
 
@@ -66,10 +68,23 @@ public class StarRocksSinkWriter extends AbstractSinkWriter<SeaTunnelRow, Void>
         this.tableSchema = tableSchema;
         SeaTunnelRowType seaTunnelRowType = tableSchema.toPhysicalRowDataType();
         this.serializer = createSerializer(sinkConfig, seaTunnelRowType);
-        this.manager = new StarRocksSinkManager(sinkConfig, tableSchema);
         this.sinkConfig = sinkConfig;
         this.sinkTablePath = tablePath;
+        this.metricScope = createMetricScope(context, sinkConfig, tablePath);
+        this.manager = new StarRocksSinkManager(sinkConfig, tableSchema, metricScope);
         context.registerFlushAction(this::timerFlush);
+    }
+
+    private static MetricsContext.Scope createMetricScope(
+            SinkWriter.Context context, SinkConfig sinkConfig, TablePath tablePath) {
+        if (context == null) {
+            return MetricsContext.NOOP;
+        }
+        String tableScope =
+                tablePath != null
+                        ? tablePath.getFullName()
+                        : sinkConfig.getDatabase() + "." + sinkConfig.getTable();
+        return MetricsContext.orNoop(context.metricScope("starrocks.sink", tableScope));
     }
 
     @Override
@@ -108,7 +123,7 @@ public class StarRocksSinkWriter extends AbstractSinkWriter<SeaTunnelRow, Void>
 
         this.tableSchema = newSchema;
         this.serializer = newSerializer;
-        this.manager = new StarRocksSinkManager(sinkConfig, newSchema);
+        this.manager = new StarRocksSinkManager(sinkConfig, newSchema, metricScope);
     }
 
     /** Runs the DDL on the StarRocks table over JDBC. */
@@ -161,6 +176,8 @@ public class StarRocksSinkWriter extends AbstractSinkWriter<SeaTunnelRow, Void>
         } catch (IOException e) {
             log.error("Close starRocks manager failed.", e);
             throw CommonError.closeFailed(StarRocksBaseOptions.CONNECTOR_IDENTITY, e);
+        } finally {
+            metricScope.close();
         }
     }
 

@@ -18,11 +18,17 @@
 package org.apache.seatunnel.engine.server.task.operation;
 
 import org.apache.seatunnel.api.common.metrics.RawJobMetrics;
+import org.apache.seatunnel.engine.server.SeaTunnelServer;
+import org.apache.seatunnel.engine.server.TaskExecutionService;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
 import org.apache.seatunnel.engine.server.metrics.JobMetricsCollector;
 import org.apache.seatunnel.engine.server.serializable.TaskDataSerializerHook;
 
 import com.hazelcast.cluster.Address;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
+import com.hazelcast.internal.metrics.ProbeLevel;
+import com.hazelcast.internal.metrics.ProbeUnit;
 import com.hazelcast.logging.ILogger;
 import com.hazelcast.nio.ObjectDataInput;
 import com.hazelcast.nio.ObjectDataOutput;
@@ -65,8 +71,32 @@ public class GetTaskGroupMetricsOperation extends Operation implements Identifie
 
         JobMetricsCollector metricsRenderer =
                 new JobMetricsCollector(taskGroupLocations, nodeEngine.getLocalMember(), logger);
-        nodeEngine.getMetricsRegistry().collect(metricsRenderer);
+        TaskExecutionService taskExecutionService = resolveTaskExecutionService();
+        if (taskExecutionService != null) {
+            MetricDescriptor baseDescriptor = nodeEngine.getMetricsRegistry().newMetricDescriptor();
+            taskExecutionService.provideDynamicMetricsForTaskGroups(
+                    taskGroupLocations,
+                    baseDescriptor,
+                    new DirectMetricsCollectionContext(metricsRenderer));
+        } else {
+            nodeEngine.getMetricsRegistry().collect(metricsRenderer);
+        }
         response = metricsRenderer.getMetrics();
+    }
+
+    private TaskExecutionService resolveTaskExecutionService() {
+        try {
+            Object service = getService();
+            if (service instanceof SeaTunnelServer) {
+                return ((SeaTunnelServer) service).getTaskExecutionService();
+            }
+        } catch (Exception e) {
+            getLogger()
+                    .fine(
+                            "Falling back to global MetricsRegistry collection because TaskExecutionService is unavailable.",
+                            e);
+        }
+        return null;
     }
 
     @Override
@@ -101,5 +131,46 @@ public class GetTaskGroupMetricsOperation extends Operation implements Identifie
     @Override
     public int getClassId() {
         return TaskDataSerializerHook.GET_TASKGROUP_METRICS_OPERATION;
+    }
+
+    private static final class DirectMetricsCollectionContext implements MetricsCollectionContext {
+        private final JobMetricsCollector collector;
+
+        private DirectMetricsCollectionContext(JobMetricsCollector collector) {
+            this.collector = collector;
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, Object source) {}
+
+        @Override
+        public void collect(
+                MetricDescriptor descriptor,
+                String name,
+                ProbeLevel level,
+                ProbeUnit unit,
+                long value) {
+            collector.collectLong(descriptor.withMetric(name).withUnit(unit), value);
+        }
+
+        @Override
+        public void collect(
+                MetricDescriptor descriptor,
+                String name,
+                ProbeLevel level,
+                ProbeUnit unit,
+                double value) {
+            collector.collectDouble(descriptor.withMetric(name).withUnit(unit), value);
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, long value) {
+            collector.collectLong(descriptor, value);
+        }
+
+        @Override
+        public void collect(MetricDescriptor descriptor, double value) {
+            collector.collectDouble(descriptor, value);
+        }
     }
 }
