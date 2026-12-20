@@ -76,4 +76,11 @@ public class RocketMqSinkOptions extends RocketMqBaseOptions {
                     .intType()
                     .defaultValue(DEFAULT_SEND_MESSAGE_TIMEOUT_MILLIS)
                     .withDescription("Timeout for sending messages.");
+
+    public static final Option<Boolean> MERGE_UPDATE_EVENT =
+            Options.key("merge_update_event")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to merge UPDATE_BEFORE and UPDATE_AFTER into a single update event for CDC JSON formats (canal_json, debezium_json, ogg_json, maxwell_json).");
 }

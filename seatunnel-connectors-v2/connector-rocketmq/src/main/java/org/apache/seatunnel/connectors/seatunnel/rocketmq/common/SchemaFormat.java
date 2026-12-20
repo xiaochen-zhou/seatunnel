@@ -23,7 +23,11 @@ import org.apache.seatunnel.format.json.exception.SeaTunnelJsonFormatException;
 /** schema format type */
 public enum SchemaFormat {
     JSON("json"),
-    TEXT("text");
+    TEXT("text"),
+    CANAL_JSON("canal_json"),
+    DEBEZIUM_JSON("debezium_json"),
+    OGG_JSON("ogg_json"),
+    MAXWELL_JSON("maxwell_json");
 
     private final String name;
 
@@ -34,7 +38,7 @@ public enum SchemaFormat {
     /** find format */
     public static SchemaFormat find(String name) {
         for (SchemaFormat format : values()) {
-            if (format.getName().equals(name)) {
+            if (format.getName().equalsIgnoreCase(name)) {
                 return format;
             }
         }

@@ -82,7 +82,8 @@ public class RocketMqSinkWriter extends AbstractSinkWriter<SeaTunnelRow, Void> {
                 getPartitionKeyFields(seaTunnelRowType),
                 seaTunnelRowType,
                 producerMetadata.getFormat(),
-                producerMetadata.getFieldDelimiter());
+                producerMetadata.getFieldDelimiter(),
+                producerMetadata.isMergeUpdateEvent());
     }
 
     private List<String> getPartitionKeyFields(SeaTunnelRowType seaTunnelRowType) {

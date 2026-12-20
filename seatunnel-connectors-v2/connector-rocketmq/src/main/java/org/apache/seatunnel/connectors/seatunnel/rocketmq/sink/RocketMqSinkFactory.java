@@ -46,6 +46,7 @@ public class RocketMqSinkFactory implements TableSinkFactory {
                         RocketMqSinkOptions.MAX_MESSAGE_SIZE,
                         RocketMqSinkOptions.SEND_MESSAGE_TIMEOUT_MILLIS,
                         RocketMqSinkOptions.TAG,
+                        RocketMqSinkOptions.MERGE_UPDATE_EVENT,
                         RocketMqBaseOptions.FORMAT,
                         RocketMqBaseOptions.FIELD_DELIMITER,
                         RocketMqBaseOptions.ACL_ENABLED)

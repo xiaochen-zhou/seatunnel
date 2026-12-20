@@ -24,13 +24,18 @@ import org.apache.seatunnel.api.table.type.SeaTunnelRowType;
 import org.apache.seatunnel.common.exception.CommonErrorCodeDeprecated;
 import org.apache.seatunnel.connectors.seatunnel.rocketmq.common.SchemaFormat;
 import org.apache.seatunnel.format.json.JsonSerializationSchema;
+import org.apache.seatunnel.format.json.canal.CanalJsonSerializationSchema;
+import org.apache.seatunnel.format.json.debezium.DebeziumJsonSerializationSchema;
 import org.apache.seatunnel.format.json.exception.SeaTunnelJsonFormatException;
+import org.apache.seatunnel.format.json.maxwell.MaxWellJsonSerializationSchema;
+import org.apache.seatunnel.format.json.ogg.OggJsonSerializationSchema;
 import org.apache.seatunnel.format.text.TextSerializationSchema;
 
 import org.apache.rocketmq.common.message.Message;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.function.Function;
 
@@ -47,11 +52,21 @@ public class DefaultSeaTunnelRowSerializer implements SeaTunnelRowSerializer<byt
             SeaTunnelRowType seaTunnelRowType,
             SchemaFormat format,
             String delimiter) {
+        this(topic, tag, seaTunnelRowType, format, delimiter, false);
+    }
+
+    public DefaultSeaTunnelRowSerializer(
+            String topic,
+            String tag,
+            SeaTunnelRowType seaTunnelRowType,
+            SchemaFormat format,
+            String delimiter,
+            boolean mergeUpdateEvent) {
         this(
                 topic,
                 tag,
                 element -> null,
-                createSerializationSchema(seaTunnelRowType, format, delimiter));
+                createSerializationSchema(seaTunnelRowType, format, delimiter, mergeUpdateEvent));
     }
 
     public DefaultSeaTunnelRowSerializer(
@@ -61,11 +76,22 @@ public class DefaultSeaTunnelRowSerializer implements SeaTunnelRowSerializer<byt
             SeaTunnelRowType seaTunnelRowType,
             SchemaFormat format,
             String delimiter) {
+        this(topic, tag, keyFieldNames, seaTunnelRowType, format, delimiter, false);
+    }
+
+    public DefaultSeaTunnelRowSerializer(
+            String topic,
+            String tag,
+            List<String> keyFieldNames,
+            SeaTunnelRowType seaTunnelRowType,
+            SchemaFormat format,
+            String delimiter,
+            boolean mergeUpdateEvent) {
         this(
                 topic,
                 tag,
                 createKeySerializationSchema(keyFieldNames, seaTunnelRowType),
-                createSerializationSchema(seaTunnelRowType, format, delimiter));
+                createSerializationSchema(seaTunnelRowType, format, delimiter, mergeUpdateEvent));
     }
 
     public DefaultSeaTunnelRowSerializer(
@@ -80,7 +106,10 @@ public class DefaultSeaTunnelRowSerializer implements SeaTunnelRowSerializer<byt
     }
 
     private static SerializationSchema createSerializationSchema(
-            SeaTunnelRowType rowType, SchemaFormat format, String delimiter) {
+            SeaTunnelRowType rowType,
+            SchemaFormat format,
+            String delimiter,
+            boolean mergeUpdateEvent) {
         switch (format) {
             case TEXT:
                 return TextSerializationSchema.builder()
@@ -89,6 +118,18 @@ public class DefaultSeaTunnelRowSerializer implements SeaTunnelRowSerializer<byt
                         .build();
             case JSON:
                 return new JsonSerializationSchema(rowType);
+            case CANAL_JSON:
+                return new CanalJsonSerializationSchema(
+                        rowType, StandardCharsets.UTF_8, mergeUpdateEvent);
+            case DEBEZIUM_JSON:
+                return new DebeziumJsonSerializationSchema(
+                        rowType, StandardCharsets.UTF_8, mergeUpdateEvent);
+            case OGG_JSON:
+                return new OggJsonSerializationSchema(
+                        rowType, StandardCharsets.UTF_8, mergeUpdateEvent);
+            case MAXWELL_JSON:
+                return new MaxWellJsonSerializationSchema(
+                        rowType, StandardCharsets.UTF_8, mergeUpdateEvent);
             default:
                 throw new SeaTunnelJsonFormatException(
                         CommonErrorCodeDeprecated.UNSUPPORTED_DATA_TYPE,
