@@ -41,14 +41,23 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 @Slf4j
 public class PaimonCatalogTest {
@@ -280,6 +289,109 @@ public class PaimonCatalogTest {
                 () ->
                         paimonCatalog.alterTable(
                                 identifier, Collections.singletonList(change), true));
+    }
+
+    @Test
+    public void createDatabaseOnHiveCatalogShouldPassOwnerFromHadoopUserName() throws Exception {
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("warehouse", "/tmp/paimon");
+        properties.put("catalog_type", "hive");
+        properties.put("catalog_uri", "thrift://localhost:9083");
+        properties.put("database", "test_db");
+        properties.put("table", "test_tbl");
+        properties.put(
+                "paimon.hadoop.conf", Collections.singletonMap("hadoop_user_name", " alice "));
+
+        PaimonCatalog catalog = new PaimonCatalog(CATALOG_NAME, ReadonlyConfig.fromMap(properties));
+        org.apache.paimon.catalog.Catalog delegate = mock(org.apache.paimon.catalog.Catalog.class);
+        injectDelegateCatalog(catalog, delegate);
+
+        catalog.createDatabase(TablePath.of("test_db", "test_tbl"), true);
+
+        verify(delegate)
+                .createDatabase(
+                        "test_db",
+                        true,
+                        Collections.singletonMap(
+                                org.apache.paimon.catalog.Catalog.OWNER_PROP, "alice"));
+        verifyNoMoreInteractions(delegate);
+    }
+
+    @Test
+    public void createDatabaseOnHiveCatalogShouldReadOwnerFromHadoopConfPath(@TempDir Path tempDir)
+            throws Exception {
+        String coreSiteXml =
+                "<configuration><property><name>hadoop_user_name</name><value>bob</value></property></configuration>";
+        Files.write(tempDir.resolve("core-site.xml"), coreSiteXml.getBytes(StandardCharsets.UTF_8));
+
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("warehouse", "/tmp/paimon");
+        properties.put("catalog_type", "hive");
+        properties.put("catalog_uri", "thrift://localhost:9083");
+        properties.put("database", "test_db");
+        properties.put("table", "test_tbl");
+        properties.put("paimon.hadoop.conf-path", tempDir.toString());
+
+        PaimonCatalog catalog = new PaimonCatalog(CATALOG_NAME, ReadonlyConfig.fromMap(properties));
+        org.apache.paimon.catalog.Catalog delegate = mock(org.apache.paimon.catalog.Catalog.class);
+        injectDelegateCatalog(catalog, delegate);
+
+        catalog.createDatabase(TablePath.of("test_db", "test_tbl"), false);
+
+        verify(delegate)
+                .createDatabase(
+                        "test_db",
+                        false,
+                        Collections.singletonMap(
+                                org.apache.paimon.catalog.Catalog.OWNER_PROP, "bob"));
+        verifyNoMoreInteractions(delegate);
+    }
+
+    @Test
+    public void createDatabaseOnHiveCatalogWithoutOwnerShouldNotPassProperties() throws Exception {
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("warehouse", "/tmp/paimon");
+        properties.put("catalog_type", "hive");
+        properties.put("catalog_uri", "thrift://localhost:9083");
+        properties.put("database", "test_db");
+        properties.put("table", "test_tbl");
+        properties.put("paimon.hadoop.conf", Collections.singletonMap("hadoop_user_name", "   "));
+
+        PaimonCatalog catalog = new PaimonCatalog(CATALOG_NAME, ReadonlyConfig.fromMap(properties));
+        org.apache.paimon.catalog.Catalog delegate = mock(org.apache.paimon.catalog.Catalog.class);
+        injectDelegateCatalog(catalog, delegate);
+
+        catalog.createDatabase(TablePath.of("test_db", "test_tbl"), true);
+
+        verify(delegate).createDatabase("test_db", true);
+        verifyNoMoreInteractions(delegate);
+    }
+
+    @Test
+    public void createDatabaseOnNonHiveCatalogShouldNotPassOwner() throws Exception {
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("warehouse", "/tmp/paimon");
+        properties.put("catalog_type", "filesystem");
+        properties.put("database", "test_db");
+        properties.put("table", "test_tbl");
+        properties.put("paimon.hadoop.conf", Collections.singletonMap("hadoop_user_name", "alice"));
+
+        PaimonCatalog catalog = new PaimonCatalog(CATALOG_NAME, ReadonlyConfig.fromMap(properties));
+        org.apache.paimon.catalog.Catalog delegate = mock(org.apache.paimon.catalog.Catalog.class);
+        injectDelegateCatalog(catalog, delegate);
+
+        catalog.createDatabase(TablePath.of("test_db", "test_tbl"), true);
+
+        verify(delegate).createDatabase("test_db", true);
+        verifyNoMoreInteractions(delegate);
+    }
+
+    private static void injectDelegateCatalog(
+            PaimonCatalog paimonCatalog, org.apache.paimon.catalog.Catalog delegate)
+            throws Exception {
+        Field catalogField = PaimonCatalog.class.getDeclaredField("catalog");
+        catalogField.setAccessible(true);
+        catalogField.set(paimonCatalog, delegate);
     }
 
     @AfterEach

@@ -17,6 +17,8 @@
 
 package org.apache.seatunnel.connectors.seatunnel.paimon.catalog;
 
+import org.apache.seatunnel.shade.org.apache.commons.lang3.StringUtils;
+
 import org.apache.seatunnel.api.common.SeaTunnelAPIErrorCode;
 import org.apache.seatunnel.api.configuration.ReadonlyConfig;
 import org.apache.seatunnel.api.table.catalog.Catalog;
@@ -54,6 +56,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.io.Closeable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -207,7 +210,19 @@ public class PaimonCatalog implements Catalog, PaimonTable {
     public void createDatabase(TablePath tablePath, boolean ignoreIfExists)
             throws DatabaseAlreadyExistException, CatalogException {
         try {
-            catalog.createDatabase(tablePath.getDatabaseName(), ignoreIfExists);
+            String owner =
+                    readonlyConfig.get(PaimonBaseOptions.CATALOG_TYPE) == PaimonCatalogEnum.HIVE
+                            ? paimonCatalogLoader.getHadoopUserName()
+                            : null;
+            if (StringUtils.isNotBlank(owner)) {
+                catalog.createDatabase(
+                        tablePath.getDatabaseName(),
+                        ignoreIfExists,
+                        Collections.singletonMap(
+                                org.apache.paimon.catalog.Catalog.OWNER_PROP, owner.trim()));
+            } else {
+                catalog.createDatabase(tablePath.getDatabaseName(), ignoreIfExists);
+            }
         } catch (org.apache.paimon.catalog.Catalog.DatabaseAlreadyExistException e) {
             throw new DatabaseAlreadyExistException(this.catalogName, tablePath.getDatabaseName());
         }
