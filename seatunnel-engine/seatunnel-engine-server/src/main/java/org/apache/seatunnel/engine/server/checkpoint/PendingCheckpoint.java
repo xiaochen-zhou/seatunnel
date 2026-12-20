@@ -136,7 +136,10 @@ public class PendingCheckpoint implements Checkpoint {
                 continue;
             }
             stateSize +=
-                    state.getState().stream().filter(Objects::nonNull).map(s -> s.length).count();
+                    state.getState().stream()
+                            .filter(Objects::nonNull)
+                            .mapToLong(s -> s.length)
+                            .sum();
             actionState.reportState(state.getIndex(), state);
         }
         statistics.reportSubtaskStatistics(
