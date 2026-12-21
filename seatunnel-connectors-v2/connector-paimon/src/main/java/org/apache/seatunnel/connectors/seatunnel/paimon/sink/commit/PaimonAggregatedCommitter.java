@@ -22,6 +22,7 @@ import org.apache.seatunnel.api.sink.SupportMultiTableSinkAggregatedCommitter;
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonHadoopConfiguration;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorErrorCode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorException;
+import org.apache.seatunnel.connectors.seatunnel.paimon.metrics.SeaTunnelPaimonMetricRegistry;
 import org.apache.seatunnel.connectors.seatunnel.paimon.security.PaimonSecurityContext;
 
 import org.apache.paimon.table.FileStoreTable;
@@ -49,10 +50,22 @@ public class PaimonAggregatedCommitter
 
     private final FileStoreTable table;
 
+    private transient SeaTunnelPaimonMetricRegistry metricRegistry;
+
     public PaimonAggregatedCommitter(
             Table table, PaimonHadoopConfiguration paimonHadoopConfiguration) {
         this.table = (FileStoreTable) table;
         PaimonSecurityContext.shouldEnableKerberos(paimonHadoopConfiguration);
+    }
+
+    @Override
+    public void init(Context context) {
+        init();
+        if (context != null && context.getMetricsContext() != null) {
+            this.metricRegistry =
+                    new SeaTunnelPaimonMetricRegistry(
+                            context.getMetricsContext(), table.fullName(), false);
+        }
     }
 
     @Override
@@ -65,7 +78,11 @@ public class PaimonAggregatedCommitter
     }
 
     private void commit(String commitUser, List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) {
-        try (TableCommitImpl tableCommit = table.newCommit(commitUser)) {
+        TableCommitImpl commit = table.newCommit(commitUser);
+        if (metricRegistry != null) {
+            commit.withMetricRegistry(metricRegistry);
+        }
+        try (TableCommitImpl tableCommit = commit) {
             PaimonSecurityContext.runSecured(
                     () -> {
                         log.debug("Trying to commit states streaming mode");
@@ -138,5 +155,9 @@ public class PaimonAggregatedCommitter
     }
 
     @Override
-    public void close() throws IOException {}
+    public void close() throws IOException {
+        if (metricRegistry != null) {
+            metricRegistry.close();
+        }
+    }
 }

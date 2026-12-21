@@ -122,6 +122,7 @@ public class RestConstant {
     public static final String REST_URL_OPTION_RULES = "/option-rules";
     public static final String REST_URL_CHECKPOINT_OVERVIEW = "/jobs/checkpoints";
     public static final String REST_URL_CHECKPOINT_HISTORY = "/jobs/checkpoints/history";
+    public static final String REST_URL_JOB_METRICS = "/jobs/metrics";
     public static final String REST_URL_REALTIME_METRICS = "/metrics/realtime";
     // api path end
 

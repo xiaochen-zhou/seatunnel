@@ -19,6 +19,8 @@ package org.apache.seatunnel.api.common.metrics;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,6 +31,10 @@ public abstract class AbstractMetricsContext implements MetricsContext, Serializ
     private static final long serialVersionUID = 1L;
 
     protected final Map<String, Metric> metrics = new ConcurrentHashMap<>();
+
+    // Gauges wrap live runtime callbacks (often holding non-serializable connector state),
+    // so they are excluded from Java serialization and evaluated dynamically during scrape.
+    protected transient Map<String, Gauge<?>> gauges = new ConcurrentHashMap<>();
 
     @Override
     public Counter counter(String name) {
@@ -56,6 +62,52 @@ public abstract class AbstractMetricsContext implements MetricsContext, Serializ
     public <M extends Meter> M meter(String name, M meter) {
         this.addMetric(name, meter);
         return meter;
+    }
+
+    @Override
+    public <T extends Number> Gauge<T> gauge(String name, Gauge<T> gauge) {
+        if (gauge == null) {
+            log.warn("Ignoring attempted add of a gauge due to being null for name {}.", name);
+            return null;
+        }
+        synchronized (this) {
+            if (this.metrics.containsKey(name)) {
+                log.warn(
+                        "Name collision: MetricsContext already contains a Metric with the name '"
+                                + name
+                                + "'. Gauge will not be reported.");
+                return gauge;
+            }
+            ensureGauges().put(name, gauge);
+        }
+        return gauge;
+    }
+
+    @Override
+    public void unregister(String name) {
+        if (name == null) {
+            return;
+        }
+        synchronized (this) {
+            this.metrics.remove(name);
+            ensureGauges().remove(name);
+        }
+    }
+
+    protected Map<String, Gauge<?>> getGauges() {
+        return ensureGauges();
+    }
+
+    private Map<String, Gauge<?>> ensureGauges() {
+        if (this.gauges == null) {
+            this.gauges = new ConcurrentHashMap<>();
+        }
+        return this.gauges;
+    }
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        this.gauges = new ConcurrentHashMap<>();
     }
 
     protected void addMetric(String name, Metric metric) {

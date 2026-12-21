@@ -168,12 +168,18 @@ public class SourceFlowLifeCycle<T, SplitT extends SourceSplit> extends ActionFl
     @Override
     public void init() throws Exception {
         this.splitSerializer = sourceAction.getSource().getSplitSerializer();
+        MetricsContext readerMetricsContext =
+                runningTask instanceof SeaTunnelTask
+                        ? ((SeaTunnelTask) runningTask)
+                                .createConnectorMetricsContext(
+                                        "source", sourceAction.getName(), String.valueOf(indexID))
+                        : metricsContext;
         this.context =
                 new SourceReaderContext(
                         indexID,
                         sourceAction.getSource().getBoundedness(),
                         this,
-                        metricsContext,
+                        readerMetricsContext,
                         eventListener);
         this.sourceReadNs = metricsContext.counter(SOURCE_READ_NANOS + "#" + sourceAction.getId());
         this.sourceIdleNs = metricsContext.counter(SOURCE_IDLE_NANOS + "#" + sourceAction.getId());

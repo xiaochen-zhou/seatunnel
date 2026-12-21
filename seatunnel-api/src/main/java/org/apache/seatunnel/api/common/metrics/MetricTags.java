@@ -40,4 +40,10 @@ public final class MetricTags {
     public static final String SERVICE = "service";
 
     public static final String TASK_GROUP_LOCATION = "taskGroupLocation";
+
+    public static final String CONNECTOR_ROLE = "connectorRole";
+
+    public static final String CONNECTOR_NAME = "connectorName";
+
+    public static final String SUBTASK_INDEX = "subtaskIndex";
 }

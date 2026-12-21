@@ -395,11 +395,17 @@ public class SinkFlowLifeCycle<T, CommitInfoT extends Serializable, AggregatedCo
                             .collect(Collectors.toList());
         }
         initRowErrorCollectorIfNeed();
+        MetricsContext writerMetricsContext =
+                runningTask instanceof SeaTunnelTask
+                        ? ((SeaTunnelTask) runningTask)
+                                .createConnectorMetricsContext(
+                                        "sink", sinkAction.getName(), String.valueOf(indexID))
+                        : metricsContext;
         this.writerContext =
                 new SinkWriterContext(
                         sinkAction.getParallelism(),
                         indexID,
-                        metricsContext,
+                        writerMetricsContext,
                         eventListener,
                         stageRowErrorCollector);
         if (states.isEmpty()) {

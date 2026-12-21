@@ -17,6 +17,8 @@
 
 package org.apache.seatunnel.api.sink;
 
+import org.apache.seatunnel.api.common.metrics.MetricsContext;
+
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.List;
@@ -37,6 +39,20 @@ public interface SinkAggregatedCommitter<CommitInfoT, AggregatedCommitInfoT> ext
      * this.
      */
     default void init() {};
+
+    /**
+     * Initialize sink aggregated committer with runtime context (such as {@link MetricsContext}).
+     *
+     * @param context committer runtime context
+     */
+    default void init(Context context) {
+        init();
+    }
+
+    /** Runtime context provided to {@link SinkAggregatedCommitter} during initialization. */
+    interface Context extends Serializable {
+        MetricsContext getMetricsContext();
+    }
 
     /** Re-commit message to third party data receiver, The method need to achieve idempotency. */
     default List<AggregatedCommitInfoT> restoreCommit(

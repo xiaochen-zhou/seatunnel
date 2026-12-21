@@ -59,6 +59,46 @@ public class SeaTunnelMetricsContext extends AbstractMetricsContext
                                         + " data type");
                     }
                 });
+        getGauges()
+                .forEach(
+                        (name, gauge) -> {
+                            Number value;
+                            try {
+                                value = gauge.getValue();
+                            } catch (Throwable t) {
+                                log.warn(
+                                        "Failed to evaluate gauge metric '{}', skipping sample.",
+                                        name,
+                                        t);
+                                return;
+                            }
+                            if (value == null) {
+                                return;
+                            }
+                            if (value instanceof Double || value instanceof Float) {
+                                double doubleValue = value.doubleValue();
+                                if (Double.isNaN(doubleValue) || Double.isInfinite(doubleValue)) {
+                                    log.debug(
+                                            "Skipping non-finite gauge metric '{}' value: {}",
+                                            name,
+                                            doubleValue);
+                                    return;
+                                }
+                                context.collect(
+                                        tagger.copy(),
+                                        name,
+                                        ProbeLevel.INFO,
+                                        toProbeUnit(gauge.unit()),
+                                        doubleValue);
+                            } else {
+                                context.collect(
+                                        tagger.copy(),
+                                        name,
+                                        ProbeLevel.INFO,
+                                        toProbeUnit(gauge.unit()),
+                                        value.longValue());
+                            }
+                        });
     }
 
     private ProbeUnit toProbeUnit(Unit unit) {

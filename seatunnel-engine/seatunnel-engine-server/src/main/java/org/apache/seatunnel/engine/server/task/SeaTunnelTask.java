@@ -145,6 +145,8 @@ public abstract class SeaTunnelTask extends AbstractTask {
 
     private SeaTunnelMetricsContext metricsContext;
 
+    private transient List<ScopedConnectorMetrics> connectorMetricsContexts;
+
     private transient boolean observabilityEnabled;
 
     public SeaTunnelTask(
@@ -649,6 +651,18 @@ public abstract class SeaTunnelTask extends AbstractTask {
         return metricsContext;
     }
 
+    public synchronized MetricsContext createConnectorMetricsContext(
+            String connectorRole, String connectorName, String subtaskIndex) {
+        if (connectorMetricsContexts == null) {
+            connectorMetricsContexts = new CopyOnWriteArrayList<>();
+        }
+        SeaTunnelMetricsContext connectorMetricsContext = new SeaTunnelMetricsContext();
+        connectorMetricsContexts.add(
+                new ScopedConnectorMetrics(
+                        connectorRole, connectorName, subtaskIndex, connectorMetricsContext));
+        return connectorMetricsContext;
+    }
+
     @Override
     public void provideDynamicMetrics(
             MetricDescriptor descriptor, MetricsCollectionContext context) {
@@ -658,6 +672,36 @@ public abstract class SeaTunnelTask extends AbstractTask {
                             .copy()
                             .withTag(MetricTags.TASK_NAME, this.getClass().getSimpleName()),
                     context);
+        }
+        if (connectorMetricsContexts != null) {
+            for (ScopedConnectorMetrics scoped : connectorMetricsContexts) {
+                MetricDescriptor scopedDescriptor =
+                        descriptor
+                                .copy()
+                                .withTag(MetricTags.TASK_NAME, this.getClass().getSimpleName())
+                                .withTag(MetricTags.CONNECTOR_ROLE, scoped.role)
+                                .withTag(MetricTags.CONNECTOR_NAME, scoped.name)
+                                .withTag(MetricTags.SUBTASK_INDEX, scoped.subtaskIndex);
+                scoped.metricsContext.provideDynamicMetrics(scopedDescriptor, context);
+            }
+        }
+    }
+
+    private static final class ScopedConnectorMetrics {
+        private final String role;
+        private final String name;
+        private final String subtaskIndex;
+        private final SeaTunnelMetricsContext metricsContext;
+
+        private ScopedConnectorMetrics(
+                String role,
+                String name,
+                String subtaskIndex,
+                SeaTunnelMetricsContext metricsContext) {
+            this.role = role;
+            this.name = name;
+            this.subtaskIndex = subtaskIndex;
+            this.metricsContext = metricsContext;
         }
     }
 }
