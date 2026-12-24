@@ -19,11 +19,15 @@ package org.apache.seatunnel.connectors.seatunnel.paimon.sink.commit;
 
 import org.apache.seatunnel.api.sink.SinkAggregatedCommitter;
 import org.apache.seatunnel.api.sink.SupportMultiTableSinkAggregatedCommitter;
+import org.apache.seatunnel.common.constants.JobMode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonHadoopConfiguration;
+import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonSinkOptions;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorErrorCode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorException;
 import org.apache.seatunnel.connectors.seatunnel.paimon.security.PaimonSecurityContext;
+import org.apache.seatunnel.connectors.seatunnel.paimon.utils.PaimonOverwritePartitionValidator;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -53,10 +57,44 @@ public class PaimonAggregatedCommitter
 
     private final FileStoreTable table;
 
+    private final Map<String, String> overwritePartition;
+
+    private final JobMode jobMode;
+
+    private transient Long committedOverwriteCheckpointId;
+
     public PaimonAggregatedCommitter(
             Table table, PaimonHadoopConfiguration paimonHadoopConfiguration) {
+        this(table, paimonHadoopConfiguration, Collections.emptyMap(), null);
+    }
+
+    public PaimonAggregatedCommitter(
+            Table table,
+            PaimonHadoopConfiguration paimonHadoopConfiguration,
+            Map<String, String> overwritePartition,
+            JobMode jobMode) {
         this.table = (FileStoreTable) table;
+        this.overwritePartition =
+                overwritePartition == null || overwritePartition.isEmpty()
+                        ? Collections.emptyMap()
+                        : Collections.unmodifiableMap(new LinkedHashMap<>(overwritePartition));
+        this.jobMode = jobMode;
         PaimonSecurityContext.shouldEnableKerberos(paimonHadoopConfiguration);
+    }
+
+    private Map<String, String> effectiveOverwritePartition() {
+        return overwritePartition == null ? Collections.emptyMap() : overwritePartition;
+    }
+
+    private void logEmptyOverwriteIfApplicable() {
+        Map<String, String> effectiveOverwrite = effectiveOverwritePartition();
+        if (!effectiveOverwrite.isEmpty()) {
+            log.warn(
+                    "Skipping Paimon '{}'={} on table {} because 0 records were written; existing partition data is preserved.",
+                    PaimonSinkOptions.OVERWRITE_PARTITION.key(),
+                    effectiveOverwrite,
+                    table == null ? "<unknown>" : table.name());
+        }
     }
 
     @Override
@@ -74,17 +112,30 @@ public class PaimonAggregatedCommitter
     private List<PaimonAggregatedCommitInfo> commitInternal(
             List<PaimonAggregatedCommitInfo> aggregatedCommitInfo, boolean restore) {
         if (aggregatedCommitInfo == null || aggregatedCommitInfo.isEmpty()) {
+            logEmptyOverwriteIfApplicable();
             return Collections.emptyList();
         }
-        aggregatedCommitInfo.stream()
-                .filter(Objects::nonNull)
-                .filter(info -> info.getCommitUser() != null)
-                .collect(
-                        Collectors.groupingBy(
-                                PaimonAggregatedCommitInfo::getCommitUser,
-                                LinkedHashMap::new,
-                                Collectors.toList()))
-                .forEach((commitUser, infos) -> commit(commitUser, infos, restore));
+        Map<String, List<PaimonAggregatedCommitInfo>> groupedByUser =
+                aggregatedCommitInfo.stream()
+                        .filter(Objects::nonNull)
+                        .filter(info -> info.getCommitUser() != null)
+                        .collect(
+                                Collectors.groupingBy(
+                                        PaimonAggregatedCommitInfo::getCommitUser,
+                                        LinkedHashMap::new,
+                                        Collectors.toList()));
+        if (groupedByUser.isEmpty()) {
+            logEmptyOverwriteIfApplicable();
+            return Collections.emptyList();
+        }
+        if (!effectiveOverwritePartition().isEmpty() && groupedByUser.size() > 1) {
+            throw new PaimonConnectorException(
+                    PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED,
+                    String.format(
+                            "'%s' requires a single commit user per batch job, but received %d commit users.",
+                            PaimonSinkOptions.OVERWRITE_PARTITION.key(), groupedByUser.size()));
+        }
+        groupedByUser.forEach((commitUser, infos) -> commit(commitUser, infos, restore));
         return Collections.emptyList();
     }
 
@@ -94,6 +145,12 @@ public class PaimonAggregatedCommitter
             boolean restore) {
         Map<Long, List<CommitMessage>> committablesMap = mergeCommittables(aggregatedCommitInfo);
         if (committablesMap.isEmpty()) {
+            logEmptyOverwriteIfApplicable();
+            return;
+        }
+        Map<String, String> effectiveOverwrite = effectiveOverwritePartition();
+        if (!effectiveOverwrite.isEmpty()) {
+            commitAtomicOverwrite(commitUser, committablesMap, effectiveOverwrite, restore);
             return;
         }
         try (TableCommitImpl tableCommit = table.newCommit(commitUser)) {
@@ -115,6 +172,69 @@ public class PaimonAggregatedCommitter
                                     committed,
                                     committablesMap.size());
                         }
+                        return null;
+                    });
+        } catch (Exception e) {
+            throw new PaimonConnectorException(
+                    PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED, e);
+        }
+    }
+
+    private void commitAtomicOverwrite(
+            String commitUser,
+            Map<Long, List<CommitMessage>> committablesMap,
+            Map<String, String> effectiveOverwrite,
+            boolean restore) {
+        if (JobMode.STREAMING.equals(jobMode)) {
+            throw new PaimonConnectorException(
+                    PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED,
+                    String.format(
+                            "'%s' is only supported in BATCH mode, not STREAMING mode.",
+                            PaimonSinkOptions.OVERWRITE_PARTITION.key()));
+        }
+        if (committablesMap.size() > 1) {
+            throw new PaimonConnectorException(
+                    PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED,
+                    String.format(
+                            "'%s' requires a single batch commit, but received multiple checkpoints %s. Disable periodic checkpointing for batch overwrite jobs.",
+                            PaimonSinkOptions.OVERWRITE_PARTITION.key(), committablesMap.keySet()));
+        }
+        Long checkpointId = committablesMap.keySet().iterator().next();
+        if (committedOverwriteCheckpointId != null
+                && !committedOverwriteCheckpointId.equals(checkpointId)) {
+            throw new PaimonConnectorException(
+                    PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED,
+                    String.format(
+                            "'%s' does not allow multiple overwrite commits in one job (already committed checkpoint %d, refusing checkpoint %d). Disable periodic checkpointing for batch overwrite jobs.",
+                            PaimonSinkOptions.OVERWRITE_PARTITION.key(),
+                            committedOverwriteCheckpointId,
+                            checkpointId));
+        }
+        Map<String, String> canonicalPartition =
+                PaimonOverwritePartitionValidator.resolveAndValidatePartition(
+                        table.name(), table, effectiveOverwrite);
+        // Enforce static partition overwrite in Paimon FileStoreCommitImpl (Paimon 1.1.1 defaults
+        // dynamic-partition-overwrite=true, which would ignore the static partition spec and
+        // overwrite whatever partitions appear in written files).
+        FileStoreTable commitTable =
+                (FileStoreTable)
+                        table.copy(
+                                Collections.singletonMap(
+                                        CoreOptions.DYNAMIC_PARTITION_OVERWRITE.key(), "false"));
+        try (TableCommitImpl tableCommit = commitTable.newCommit(commitUser)) {
+            PaimonSecurityContext.runSecured(
+                    () -> {
+                        tableCommit.withOverwrite(canonicalPartition);
+                        int committed = tableCommit.filterAndCommit(committablesMap);
+                        committedOverwriteCheckpointId = checkpointId;
+                        log.info(
+                                "Atomically overwrote Paimon partition {} on table {} (commitUser={}, checkpointId={}, restore={}, committed={}).",
+                                canonicalPartition,
+                                table.name(),
+                                commitUser,
+                                checkpointId,
+                                restore,
+                                committed);
                         return null;
                     });
         } catch (Exception e) {

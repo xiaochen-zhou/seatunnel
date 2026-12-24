@@ -157,7 +157,12 @@ public class PaimonSink
     @Override
     public Optional<SinkAggregatedCommitter<PaimonCommitInfo, PaimonAggregatedCommitInfo>>
             createAggregatedCommitter() throws IOException {
-        return Optional.of(new PaimonAggregatedCommitter(paimonTable, paimonHadoopConfiguration));
+        return Optional.of(
+                new PaimonAggregatedCommitter(
+                        paimonTable,
+                        paimonHadoopConfiguration,
+                        paimonSinkConfig.getOverwritePartition(),
+                        jobContext == null ? null : jobContext.getJobMode()));
     }
 
     @Override
@@ -207,7 +212,9 @@ public class PaimonSink
                         paimonCatalog,
                         catalogTable,
                         null,
-                        paimonSinkConfig.getBranch()));
+                        paimonSinkConfig.getBranch(),
+                        paimonSinkConfig.getOverwritePartition(),
+                        jobContext == null ? null : jobContext.getJobMode()));
     }
 
     @Override

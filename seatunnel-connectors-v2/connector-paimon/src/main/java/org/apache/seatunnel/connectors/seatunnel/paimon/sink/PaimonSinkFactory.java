@@ -65,6 +65,7 @@ public class PaimonSinkFactory implements TableSinkFactory {
                         PaimonSinkOptions.NON_PRIMARY_KEY,
                         PaimonSinkOptions.PRIMARY_KEYS,
                         PaimonSinkOptions.PARTITION_KEYS,
+                        PaimonSinkOptions.OVERWRITE_PARTITION,
                         PaimonSinkOptions.WRITE_PROPS,
                         PaimonSinkOptions.BRANCH,
                         SinkConnectorCommonOptions.MULTI_TABLE_SINK_REPLICA)

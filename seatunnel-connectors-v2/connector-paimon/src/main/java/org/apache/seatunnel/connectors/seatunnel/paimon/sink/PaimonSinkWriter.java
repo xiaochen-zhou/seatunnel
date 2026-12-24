@@ -60,6 +60,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.InnerTableWrite;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableWrite;
 import org.apache.paimon.utils.BranchManager;
@@ -315,7 +316,7 @@ public class PaimonSinkWriter
     private void newTableWrite() {
         TableWrite oldTableWrite = this.tableWrite;
         tableWriteClose(oldTableWrite);
-        this.tableWrite = this.paimonTable.newWrite(commitUser).withIOManager(ioManager);
+        this.tableWrite = createTableWrite();
         this.hasUncommittedWrites = false;
         this.localAppendRowsByCheckpoint.clear();
         this.localCompactByCheckpoint.clear();
@@ -325,12 +326,41 @@ public class PaimonSinkWriter
     private void reopenTableWriteForNewSnapshots(long observedLatestSnapshotId) {
         TableWrite oldTableWrite = this.tableWrite;
         tableWriteClose(oldTableWrite);
-        this.tableWrite = this.paimonTable.newWrite(commitUser).withIOManager(ioManager);
+        this.tableWrite = createTableWrite();
         this.hasUncommittedWrites = false;
         this.localAppendRowsByCheckpoint.clear();
         this.localCompactByCheckpoint.clear();
         this.syncedSnapshotId = observedLatestSnapshotId;
         this.tableWriteReopenCount++;
+    }
+
+    private TableWrite createTableWrite() {
+        FileStoreTable writeTable = this.paimonTable;
+        boolean isOverwritePartition = !paimonSinkConfig.getOverwritePartition().isEmpty();
+        if (isOverwritePartition && parallelism > 1 && !writeTable.primaryKeys().isEmpty()) {
+            // SeaTunnel Zeta does not shuffle by Paimon bucket; when multiple subtasks write to the
+            // same PK bucket during atomic overwrite, per-subtask compaction emits overlapping L>0
+            // files and fails commit with "LSM conflicts detected!". Emit L0 files only in the
+            // writer copy so the atomic OVERWRITE snapshot always succeeds cleanly.
+            log.info(
+                    "Enabling write-only on PaimonSinkWriter subtask {} (parallelism={}) for atomic overwrite-partition {} on primary-key table {} to prevent cross-subtask LSM compaction conflicts.",
+                    taskIndex,
+                    parallelism,
+                    paimonSinkConfig.getOverwritePartition(),
+                    paimonTablePath);
+            writeTable =
+                    (FileStoreTable)
+                            writeTable.copy(
+                                    Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+        }
+        InnerTableWrite innerTableWrite = writeTable.newWrite(commitUser);
+        if (isOverwritePartition) {
+            // Match Paimon BatchWriteBuilderImpl.newWrite(): ignore pre-existing files of the
+            // partition being overwritten so MergeTreeWriter never compacts old files with new
+            // files (which would otherwise cause File deletion conflicts or resurrect old rows).
+            innerTableWrite.withIgnorePreviousFiles(true);
+        }
+        return innerTableWrite.withIOManager(ioManager);
     }
 
     private boolean shouldTrackCrossSubtaskCommits() {

@@ -64,6 +64,7 @@ public class PaimonCatalogFactory implements CatalogFactory {
                         PaimonSinkOptions.NON_PRIMARY_KEY,
                         PaimonSinkOptions.PRIMARY_KEYS,
                         PaimonSinkOptions.PARTITION_KEYS,
+                        PaimonSinkOptions.OVERWRITE_PARTITION,
                         PaimonSinkOptions.WRITE_PROPS,
                         PaimonSinkOptions.BRANCH)
                 .optional(

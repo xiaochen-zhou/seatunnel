@@ -22,6 +22,7 @@ import org.apache.seatunnel.api.configuration.Options;
 import org.apache.seatunnel.api.sink.DataSaveMode;
 import org.apache.seatunnel.api.sink.SchemaSaveMode;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -61,6 +62,13 @@ public class PaimonSinkOptions extends PaimonBaseOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Default comma-separated list of partition fields to use when creating tables.");
+
+    public static final Option<Map<String, String>> OVERWRITE_PARTITION =
+            Options.key("paimon.table.overwrite-partition")
+                    .mapType()
+                    .defaultValue(Collections.emptyMap())
+                    .withDescription(
+                            "Static partition spec to atomically overwrite on batch commit (e.g. {\"dt\": \"2026-12-24\"}). Must cover all partition keys of the target Paimon table.");
 
     public static final Option<Map<String, String>> WRITE_PROPS =
             Options.key("paimon.table.write-props")

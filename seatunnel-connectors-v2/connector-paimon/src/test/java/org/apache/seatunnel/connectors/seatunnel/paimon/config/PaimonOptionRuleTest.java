@@ -60,6 +60,18 @@ class PaimonOptionRuleTest {
     }
 
     @Test
+    void testSinkOptionRuleDeclaresOverwritePartition() {
+        assertDeclaredOptions(
+                new PaimonSinkFactory().optionRule(), PaimonSinkOptions.OVERWRITE_PARTITION);
+    }
+
+    @Test
+    void testCatalogOptionRuleDeclaresOverwritePartition() {
+        assertDeclaredOptions(
+                new PaimonCatalogFactory().optionRule(), PaimonSinkOptions.OVERWRITE_PARTITION);
+    }
+
+    @Test
     void testSourceOptionRuleDeclaresBaseOptionalOptions() {
         assertDeclaredOptions(
                 new PaimonSourceFactory().optionRule(),

@@ -17,6 +17,7 @@
 
 package org.apache.seatunnel.connectors.seatunnel.paimon.config;
 
+import org.apache.seatunnel.api.common.SeaTunnelAPIErrorCode;
 import org.apache.seatunnel.api.configuration.ReadonlyConfig;
 import org.apache.seatunnel.api.options.SinkConnectorCommonOptions;
 import org.apache.seatunnel.api.sink.DataSaveMode;
@@ -33,8 +34,11 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -55,6 +59,7 @@ public class PaimonSinkConfig extends PaimonConfig {
     private final Boolean nonPrimaryKey;
     private final List<String> primaryKeys;
     private final List<String> partitionKeys;
+    private final Map<String, String> overwritePartition;
     /** Runtime writer properties from {@code paimon.table.write-props} only. */
     private final Map<String, String> writeProps;
     /**
@@ -81,6 +86,24 @@ public class PaimonSinkConfig extends PaimonConfig {
         }
         this.partitionKeys =
                 stringToList(readonlyConfig.get(PaimonSinkOptions.PARTITION_KEYS), ",");
+        this.overwritePartition =
+                parseOverwritePartition(readonlyConfig.get(PaimonSinkOptions.OVERWRITE_PARTITION));
+        if (!this.overwritePartition.isEmpty()) {
+            if (this.dataSaveMode == DataSaveMode.DROP_DATA) {
+                throw new PaimonConnectorException(
+                        SeaTunnelAPIErrorCode.CONFIG_VALIDATION_FAILED,
+                        String.format(
+                                "'%s' cannot be combined with data_save_mode=DROP_DATA (which truncates the entire table); use data_save_mode=APPEND_DATA.",
+                                PaimonSinkOptions.OVERWRITE_PARTITION.key()));
+            }
+            if (this.schemaSaveMode == SchemaSaveMode.RECREATE_SCHEMA) {
+                throw new PaimonConnectorException(
+                        SeaTunnelAPIErrorCode.CONFIG_VALIDATION_FAILED,
+                        String.format(
+                                "'%s' cannot be combined with schema_save_mode=RECREATE_SCHEMA (which drops and recreates the entire table).",
+                                PaimonSinkOptions.OVERWRITE_PARTITION.key()));
+            }
+        }
         this.tableOptions =
                 new HashMap<>(
                         readonlyConfig
@@ -104,6 +127,40 @@ public class PaimonSinkConfig extends PaimonConfig {
                 writeProps.getOrDefault(
                         PaimonSinkOptions.CHANGELOG_TMP_PATH, System.getProperty("java.io.tmpdir"));
         this.branch = readonlyConfig.get(PaimonSinkOptions.BRANCH);
+    }
+
+    public Map<String, String> getOverwritePartition() {
+        return overwritePartition == null ? Collections.emptyMap() : overwritePartition;
+    }
+
+    private static Map<String, String> parseOverwritePartition(Map<String, String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, String> parsed = new LinkedHashMap<>();
+        Set<String> seenLowerKeys = new HashSet<>();
+        for (Map.Entry<String, String> entry : raw.entrySet()) {
+            String key = entry.getKey() == null ? "" : entry.getKey().trim();
+            String value = entry.getValue() == null ? "" : entry.getValue().trim();
+            if (key.isEmpty() || value.isEmpty()) {
+                throw new PaimonConnectorException(
+                        SeaTunnelAPIErrorCode.CONFIG_VALIDATION_FAILED,
+                        String.format(
+                                "Invalid '%s': partition key and value must be non-blank, got key='%s', value='%s'.",
+                                PaimonSinkOptions.OVERWRITE_PARTITION.key(),
+                                entry.getKey(),
+                                entry.getValue()));
+            }
+            if (!seenLowerKeys.add(key.toLowerCase(Locale.ROOT))) {
+                throw new PaimonConnectorException(
+                        SeaTunnelAPIErrorCode.CONFIG_VALIDATION_FAILED,
+                        String.format(
+                                "Invalid '%s': duplicate partition key '%s' (case-insensitive).",
+                                PaimonSinkOptions.OVERWRITE_PARTITION.key(), key));
+            }
+            parsed.put(key, value);
+        }
+        return Collections.unmodifiableMap(parsed);
     }
 
     /**
