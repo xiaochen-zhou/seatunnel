@@ -1429,6 +1429,10 @@ public class JobMaster {
                         });
     }
 
+    public boolean isCheckpointDisabled() {
+        return jobCheckpointConfig != null && !jobCheckpointConfig.isCheckpointEnable();
+    }
+
     /** Execute savePoint, which will cause the job to end. */
     public CompletableFuture<Boolean> savePoint() {
         LOGGER.info(
