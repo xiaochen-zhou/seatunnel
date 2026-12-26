@@ -32,10 +32,12 @@ import org.apache.paimon.table.sink.TableCommitImpl;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
@@ -58,10 +60,19 @@ public class PaimonAggregatedCommitter
     @Override
     public List<PaimonAggregatedCommitInfo> commit(
             List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) throws IOException {
+        if (aggregatedCommitInfo == null || aggregatedCommitInfo.isEmpty()) {
+            return Collections.emptyList();
+        }
         aggregatedCommitInfo.stream()
                 .collect(Collectors.groupingBy(PaimonAggregatedCommitInfo::getCommitUser))
                 .forEach(this::commit);
         return Collections.emptyList();
+    }
+
+    @Override
+    public List<PaimonAggregatedCommitInfo> restoreCommit(
+            List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) throws IOException {
+        return commit(aggregatedCommitInfo);
     }
 
     private void commit(String commitUser, List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) {
@@ -78,7 +89,13 @@ public class PaimonAggregatedCommitter
                                                                 .stream())
                                         .collect(
                                                 Collectors.toMap(
-                                                        Map.Entry::getKey, Map.Entry::getValue));
+                                                        Map.Entry::getKey,
+                                                        entry -> new ArrayList<>(entry.getValue()),
+                                                        (left, right) -> {
+                                                            left.addAll(right);
+                                                            return left;
+                                                        },
+                                                        TreeMap::new));
                         if (!committablesMap.isEmpty()) {
                             tableCommit.filterAndCommit(committablesMap);
                         }
