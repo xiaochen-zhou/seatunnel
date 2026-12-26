@@ -111,6 +111,35 @@ public class YamlSeaTunnelDomConfigProcessor extends AbstractDomConfigProcessor 
                     .equals(name)) {
                 slotServiceConfig.setAllocateStrategy(
                         AllocateStrategy.valueOf(getTextContent(node).toUpperCase()));
+            } else if (ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_ENABLED
+                    .key()
+                    .equals(name)) {
+                slotServiceConfig.setOrphanSlotReclaimEnabled(
+                        getBooleanValue(getTextContent(node)));
+            } else if (ServerConfigOptions.MasterServerConfigOptions
+                    .ORPHAN_SLOT_RECLAIM_INTERVAL_SECONDS
+                    .key()
+                    .equals(name)) {
+                slotServiceConfig.setOrphanSlotReclaimIntervalSeconds(
+                        getIntegerValue(
+                                ServerConfigOptions.MasterServerConfigOptions
+                                        .ORPHAN_SLOT_RECLAIM_INTERVAL_SECONDS
+                                        .key(),
+                                getTextContent(node)));
+            } else if (ServerConfigOptions.MasterServerConfigOptions
+                    .ORPHAN_SLOT_RECLAIM_GRACE_SECONDS
+                    .key()
+                    .equals(name)) {
+                slotServiceConfig.setOrphanSlotReclaimGraceSeconds(
+                        getIntegerValue(
+                                ServerConfigOptions.MasterServerConfigOptions
+                                        .ORPHAN_SLOT_RECLAIM_GRACE_SECONDS
+                                        .key(),
+                                getTextContent(node)));
+            } else if (ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_DRY_RUN
+                    .key()
+                    .equals(name)) {
+                slotServiceConfig.setOrphanSlotReclaimDryRun(getBooleanValue(getTextContent(node)));
             } else {
                 LOGGER.warning("Unrecognized element: " + name);
             }

@@ -36,6 +36,7 @@ import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.config.JobConfig;
 import org.apache.seatunnel.engine.common.config.server.ConnectorJarStorageConfig;
 import org.apache.seatunnel.engine.common.config.server.ScheduleStrategy;
+import org.apache.seatunnel.engine.common.config.server.SlotServiceConfig;
 import org.apache.seatunnel.engine.common.exception.JobException;
 import org.apache.seatunnel.engine.common.exception.JobNotFoundException;
 import org.apache.seatunnel.engine.common.exception.JobRestoreInProgressException;
@@ -77,6 +78,7 @@ import org.apache.seatunnel.engine.server.master.cleanup.JobCleanupRecord;
 import org.apache.seatunnel.engine.server.master.cleanup.PipelineCleanupRecord;
 import org.apache.seatunnel.engine.server.metrics.JobMetricsUtil;
 import org.apache.seatunnel.engine.server.resourcemanager.NoEnoughResourceException;
+import org.apache.seatunnel.engine.server.resourcemanager.OrphanSlotReconciler;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManagerFactory;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
@@ -237,6 +239,10 @@ public class CoordinatorService {
 
     private final ScheduledExecutorService pipelineCleanupScheduler;
 
+    private final ScheduledExecutorService orphanSlotReconcileScheduler;
+
+    private final OrphanSlotReconciler orphanSlotReconciler;
+
     private final EngineConfig engineConfig;
 
     private final ResourceManagerFactory resourceManagerFactory;
@@ -303,6 +309,33 @@ public class CoordinatorService {
                 PIPELINE_CLEANUP_INTERVAL_SECONDS,
                 PIPELINE_CLEANUP_INTERVAL_SECONDS,
                 TimeUnit.SECONDS);
+        SlotServiceConfig slotServiceConfig =
+                engineConfig != null && engineConfig.getSlotServiceConfig() != null
+                        ? engineConfig.getSlotServiceConfig()
+                        : new SlotServiceConfig();
+        this.orphanSlotReconciler =
+                new OrphanSlotReconciler(
+                        slotServiceConfig.isOrphanSlotReclaimEnabled(),
+                        TimeUnit.SECONDS.toMillis(
+                                slotServiceConfig.getOrphanSlotReclaimGraceSeconds()),
+                        slotServiceConfig.isOrphanSlotReclaimDryRun(),
+                        this::isReadyForOrphanSlotReconciliation,
+                        () -> this.resourceManager,
+                        this::collectCoordinatorProtectedJobIds,
+                        this::collectValidSlotSnapshot);
+        if (slotServiceConfig.isOrphanSlotReclaimEnabled()) {
+            this.orphanSlotReconcileScheduler =
+                    Executors.newSingleThreadScheduledExecutor(
+                            new ThreadFactoryBuilder()
+                                    .setNameFormat("seatunnel-orphan-slot-reconcile-%d")
+                                    .setDaemon(true)
+                                    .build());
+            int intervalSeconds = slotServiceConfig.getOrphanSlotReclaimIntervalSeconds();
+            this.orphanSlotReconcileScheduler.scheduleWithFixedDelay(
+                    this::reconcileOrphanSlots, intervalSeconds, intervalSeconds, TimeUnit.SECONDS);
+        } else {
+            this.orphanSlotReconcileScheduler = null;
+        }
         scheduleStrategy = engineConfig.getScheduleStrategy();
         isWaitStrategy = scheduleStrategy.equals(ScheduleStrategy.WAIT);
     }
@@ -713,6 +746,116 @@ public class CoordinatorService {
                             "Unexpected exception in pending pipeline cleanup: %s",
                             ExceptionUtils.getMessage(t)),
                     t);
+        }
+    }
+
+    @VisibleForTesting
+    OrphanSlotReconciler.ReconcileResult reconcileOrphanSlots() {
+        try {
+            return orphanSlotReconciler.reconcileOnce();
+        } catch (Throwable t) {
+            logger.warning(
+                    String.format(
+                            "Unexpected exception in orphan slot reconciliation: %s",
+                            ExceptionUtils.getMessage(t)),
+                    t);
+            return OrphanSlotReconciler.ReconcileResult.skipped();
+        }
+    }
+
+    private boolean isReadyForOrphanSlotReconciliation() {
+        PassiveCompletableFuture<?> restoreFuture = this.restoreAllJobFromMasterNodeSwitchFuture;
+        return isActive
+                && restoreFuture != null
+                && restoreFuture.isDone()
+                && !restoreFuture.isCompletedExceptionally()
+                && !restoreFuture.isCancelled();
+    }
+
+    private Set<Long> collectCoordinatorProtectedJobIds() {
+        Set<Long> protectedJobIds = new HashSet<>(schedulingPendingJobIds);
+        for (JobMaster jobMaster : schedulingJobMasters) {
+            if (jobMaster != null && jobMaster.getJobImmutableInformation() != null) {
+                protectedJobIds.add(jobMaster.getJobImmutableInformation().getJobId());
+            }
+        }
+        return protectedJobIds;
+    }
+
+    @VisibleForTesting
+    OrphanSlotReconciler.ValidSlotSnapshot collectValidSlotSnapshot() {
+        IMap<PipelineLocation, Map<TaskGroupLocation, SlotProfile>> ownedMap =
+                this.ownedSlotProfilesIMap;
+        if (ownedMap == null) {
+            return null;
+        }
+        Map<TaskGroupLocation, SlotProfile> ownedByTaskGroup = new HashMap<>();
+        Set<SlotProfile> validSlots = new HashSet<>();
+        for (Map<TaskGroupLocation, SlotProfile> pipelineSlots : ownedMap.values()) {
+            if (pipelineSlots == null) {
+                continue;
+            }
+            for (Map.Entry<TaskGroupLocation, SlotProfile> entry : pipelineSlots.entrySet()) {
+                TaskGroupLocation location = entry.getKey();
+                SlotProfile profile = entry.getValue();
+                if (location != null && profile != null) {
+                    ownedByTaskGroup.put(location, profile);
+                    validSlots.add(profile);
+                }
+            }
+        }
+
+        // Include completed pre-apply slots that have not yet been promoted into
+        // ownedSlotProfilesIMap, while skipping task groups already recorded there so stale
+        // pre-apply entries cannot whitelist superseded slots.
+        collectPreApplyValidSlots(runningJobMasterMap.values(), ownedByTaskGroup, validSlots);
+        for (PendingJobInfo pendingJobInfo : pendingJobQueue.getJobIdMap().values()) {
+            if (pendingJobInfo != null && pendingJobInfo.getJobMaster() != null) {
+                collectPreApplyValidSlots(
+                        Collections.singleton(pendingJobInfo.getJobMaster()),
+                        ownedByTaskGroup,
+                        validSlots);
+            }
+        }
+        collectPreApplyValidSlots(schedulingJobMasters, ownedByTaskGroup, validSlots);
+
+        return new OrphanSlotReconciler.ValidSlotSnapshot(
+                validSlots, collectCoordinatorProtectedJobIds());
+    }
+
+    private static void collectPreApplyValidSlots(
+            Collection<JobMaster> jobMasters,
+            Map<TaskGroupLocation, SlotProfile> ownedByTaskGroup,
+            Set<SlotProfile> validSlots) {
+        if (jobMasters == null || jobMasters.isEmpty()) {
+            return;
+        }
+        for (JobMaster jobMaster : jobMasters) {
+            if (jobMaster == null || jobMaster.getPhysicalPlan() == null) {
+                continue;
+            }
+            Map<TaskGroupLocation, CompletableFuture<SlotProfile>> preApplyFutures =
+                    jobMaster.getPhysicalPlan().getPreApplyResourceFutures();
+            if (preApplyFutures == null || preApplyFutures.isEmpty()) {
+                continue;
+            }
+            for (Map.Entry<TaskGroupLocation, CompletableFuture<SlotProfile>> entry :
+                    preApplyFutures.entrySet()) {
+                TaskGroupLocation location = entry.getKey();
+                CompletableFuture<SlotProfile> future = entry.getValue();
+                if (location == null
+                        || future == null
+                        || ownedByTaskGroup.containsKey(location)
+                        || !future.isDone()
+                        || future.isCompletedExceptionally()
+                        || future.isCancelled()) {
+                    continue;
+                }
+                SlotProfile profile = future.getNow(null);
+                if (profile != null) {
+                    validSlots.add(profile);
+                }
+            }
         }
     }
 
@@ -1276,6 +1419,9 @@ public class CoordinatorService {
                 }
                 initCoordinatorService();
                 pendingJobScheduleEpoch.incrementAndGet();
+                if (orphanSlotReconciler != null) {
+                    orphanSlotReconciler.clear();
+                }
                 isActive = true;
                 startPendingJobScheduleThread();
                 seaTunnelServer.startRealtimeMetricsService(this);
@@ -1316,6 +1462,9 @@ public class CoordinatorService {
         // close listeners that belong to a later generation.
         JobHistoryService closingJobHistoryService = jobHistoryService;
         pendingJobScheduleEpoch.incrementAndGet();
+        if (orphanSlotReconciler != null) {
+            orphanSlotReconciler.clear();
+        }
         schedulingJobMasters.forEach(JobMaster::interrupt);
         schedulingJobMasters.clear();
         schedulingPendingJobIds.clear();
@@ -2138,9 +2287,13 @@ public class CoordinatorService {
         if (pipelineCleanupScheduler != null) {
             pipelineCleanupScheduler.shutdown();
         }
+        if (orphanSlotReconcileScheduler != null) {
+            orphanSlotReconcileScheduler.shutdown();
+        }
         clearCoordinatorService();
         awaitSchedulerTermination("master active listener", masterActiveListener);
         awaitSchedulerTermination("pipeline cleanup scheduler", pipelineCleanupScheduler);
+        awaitSchedulerTermination("orphan slot reconcile scheduler", orphanSlotReconcileScheduler);
     }
 
     /** return true if this node is a master node and the coordinator service init finished. */

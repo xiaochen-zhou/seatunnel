@@ -21,6 +21,7 @@ import lombok.Data;
 
 import java.io.Serializable;
 
+import static com.hazelcast.internal.util.Preconditions.checkNotNegative;
 import static com.hazelcast.internal.util.Preconditions.checkPositive;
 
 @Data
@@ -34,9 +35,41 @@ public class SlotServiceConfig implements Serializable {
 
     private int slotNum = ServerConfigOptions.WorkerServerConfigOptions.SLOT_NUM.defaultValue();
 
+    private boolean orphanSlotReclaimEnabled =
+            ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_ENABLED
+                    .defaultValue();
+
+    private int orphanSlotReclaimIntervalSeconds =
+            ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_INTERVAL_SECONDS
+                    .defaultValue();
+
+    private int orphanSlotReclaimGraceSeconds =
+            ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_GRACE_SECONDS
+                    .defaultValue();
+
+    private boolean orphanSlotReclaimDryRun =
+            ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_DRY_RUN
+                    .defaultValue();
+
     public void setSlotNum(int slotNum) {
         checkPositive(
                 slotNum, ServerConfigOptions.WorkerServerConfigOptions.SLOT_NUM + " must be > 0");
         this.slotNum = slotNum;
+    }
+
+    public void setOrphanSlotReclaimIntervalSeconds(int orphanSlotReclaimIntervalSeconds) {
+        checkPositive(
+                orphanSlotReclaimIntervalSeconds,
+                ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_INTERVAL_SECONDS
+                        + " must be > 0");
+        this.orphanSlotReclaimIntervalSeconds = orphanSlotReclaimIntervalSeconds;
+    }
+
+    public void setOrphanSlotReclaimGraceSeconds(int orphanSlotReclaimGraceSeconds) {
+        checkNotNegative(
+                orphanSlotReclaimGraceSeconds,
+                ServerConfigOptions.MasterServerConfigOptions.ORPHAN_SLOT_RECLAIM_GRACE_SECONDS
+                        + " must be >= 0");
+        this.orphanSlotReclaimGraceSeconds = orphanSlotReclaimGraceSeconds;
     }
 }
