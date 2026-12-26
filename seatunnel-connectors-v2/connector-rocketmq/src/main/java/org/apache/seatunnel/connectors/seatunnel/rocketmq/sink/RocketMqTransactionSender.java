@@ -63,6 +63,9 @@ public class RocketMqTransactionSender implements RocketMqProducerSender {
 
     @Override
     public void send(Message message) {
+        if (message == null) {
+            return;
+        }
         try {
             transactionMQProducer.sendMessageInTransaction(
                     message,

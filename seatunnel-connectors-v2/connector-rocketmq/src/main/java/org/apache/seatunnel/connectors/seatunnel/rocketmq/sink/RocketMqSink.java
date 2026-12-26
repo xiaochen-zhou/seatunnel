@@ -66,6 +66,8 @@ public class RocketMqSink extends AbstractSimpleSink<SeaTunnelRow, Void> {
         }
         producerMetadata.setExactlyOnce(pluginConfig.get(RocketMqSinkOptions.EXACTLY_ONCE));
         producerMetadata.setSync(pluginConfig.get(RocketMqSinkOptions.SEND_SYNC));
+        producerMetadata.setMergeUpdateEvent(
+                pluginConfig.get(RocketMqSinkOptions.MERGE_UPDATE_EVENT));
     }
 
     @Override

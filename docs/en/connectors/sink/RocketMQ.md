@@ -17,12 +17,12 @@ import ChangeLog from '../changelog/connector-rocketmq.md';
 ## Key Features
 
 - [ ] [exactly-once](../../introduction/concepts/connector-v2-features.md)
-- [ ] [cdc](../../introduction/concepts/connector-v2-features.md)
+- [x] [cdc](../../introduction/concepts/connector-v2-features.md)
 - [ ] [timer flush](../../introduction/concepts/connector-v2-features.md)
 
 ## Description
 
-Writes SeaTunnel rows to an Apache RocketMQ topic. The sink supports JSON and text message bodies, optional message tags, synchronous sending, partition key fields, and transactional messages when `exactly.once = true`.
+Writes SeaTunnel rows to an Apache RocketMQ topic. The sink supports JSON, text, and CDC JSON (`canal_json`, `debezium_json`, `ogg_json`, `maxwell_json`) message bodies, optional message tags, synchronous sending, partition key fields, and transactional messages when `exactly.once = true`.
 
 ## Sink Options
 
@@ -36,7 +36,8 @@ Writes SeaTunnel rows to an Apache RocketMQ topic. The sink supports JSON and te
 | producer.group | String | no | SeaTunnel-Producer-Group | RocketMQ producer group ID. |
 | tag | String | no | - | RocketMQ message tag written with each message. |
 | partition.key.fields | List | no | - | Field names serialized as the RocketMQ message key. Every listed field must exist in the upstream schema. |
-| format | enum | no | json | Message format. Supported values are `json` and `text`. |
+| format | enum | no | json | Message format. Supported values are `json`, `text`, `canal_json`, `debezium_json`, `ogg_json`, and `maxwell_json`. |
+| merge_update_event | Boolean | no | false | Whether to merge `UPDATE_BEFORE` and `UPDATE_AFTER` into a single update event when `format` is `canal_json`, `debezium_json`, `ogg_json`, or `maxwell_json`. |
 | field.delimiter | String | no | `,` | Field delimiter used when `format = text`. |
 | producer.send.sync | Boolean | no | false | Whether to send messages synchronously. When `false`, messages are sent asynchronously. |
 | exactly.once | Boolean | no | false | Whether to send messages via a RocketMQ transactional producer. |
@@ -216,7 +217,7 @@ When `exactly.once = true`, the sink uses RocketMQ transactional messages (`send
 
 ### What message serialization formats are supported?
 
-The sink supports `json` and `text` formats. Fields can be formatted into JSON payloads or delimited text rows according to your target consumer requirements.
+The sink supports `json`, `text`, `canal_json`, `debezium_json`, `ogg_json`, and `maxwell_json` formats. Fields can be formatted into JSON objects, delimited text rows, or CDC JSON events according to your target consumer requirements.
 
 ## Changelog
 

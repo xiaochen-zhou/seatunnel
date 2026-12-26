@@ -39,7 +39,8 @@ public class RocketMqBaseOptions extends ConnectorCommonOptions {
                     .enumType(SchemaFormat.class)
                     .defaultValue(SchemaFormat.JSON)
                     .withDescription(
-                            "Data format. The default format is json. Optional text format. The default field separator is \", \". "
+                            "Data format. The default format is json. Optional formats: text, canal_json, debezium_json, ogg_json, maxwell_json. "
+                                    + "The default field separator is \", \". "
                                     + "If you customize the delimiter, add the \"field.delimiter\" option.");
 
     public static final Option<Boolean> ACL_ENABLED =

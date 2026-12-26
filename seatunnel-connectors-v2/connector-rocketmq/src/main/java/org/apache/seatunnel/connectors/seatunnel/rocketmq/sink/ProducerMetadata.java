@@ -46,4 +46,7 @@ public class ProducerMetadata implements Serializable {
 
     /** producer send sync */
     private boolean sync;
+
+    /** merge UPDATE_BEFORE and UPDATE_AFTER into one CDC update message */
+    private boolean mergeUpdateEvent;
 }

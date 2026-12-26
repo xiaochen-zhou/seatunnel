@@ -17,12 +17,12 @@ import ChangeLog from '../changelog/connector-rocketmq.md';
 ## 主要特性
 
 - [ ] [精确一次](../../introduction/concepts/connector-v2-features.md)
-- [ ] [变更数据捕获](../../introduction/concepts/connector-v2-features.md)
+- [x] [变更数据捕获](../../introduction/concepts/connector-v2-features.md)
 - [ ] [定时刷新](../../introduction/concepts/connector-v2-features.md)
 
 ## 描述
 
-将 SeaTunnel 数据行写入 Apache RocketMQ topic。该 Sink 支持 JSON 和文本消息体、消息 tag、同步发送、按字段选择分区，以及在 `exactly.once = true` 时通过 RocketMQ 事务生产者发送消息。
+将 SeaTunnel 数据行写入 Apache RocketMQ topic。该 Sink 支持 JSON、文本及 CDC JSON（`canal_json`、`debezium_json`、`ogg_json`、`maxwell_json`）消息体、消息 tag、同步发送、按字段选择分区，以及在 `exactly.once = true` 时通过 RocketMQ 事务生产者发送消息。
 
 ## Sink 参数
 
@@ -36,7 +36,8 @@ import ChangeLog from '../changelog/connector-rocketmq.md';
 | producer.group | String | 否 | SeaTunnel-Producer-Group | RocketMQ 生产者组 ID。 |
 | tag | String | 否 | - | 写入每条消息时使用的 RocketMQ tag。 |
 | partition.key.fields | List | 否 | - | 会被序列化为 RocketMQ 消息 key 的字段名。配置的字段必须存在于上游 schema 中。 |
-| format | enum | 否 | json | 消息格式。支持 `json` 和 `text`。 |
+| format | enum | 否 | json | 消息格式。支持 `json`、`text`、`canal_json`、`debezium_json`、`ogg_json` 和 `maxwell_json`。 |
+| merge_update_event | Boolean | 否 | false | 当 `format` 为 `canal_json`、`debezium_json`、`ogg_json` 或 `maxwell_json` 时，是否将 `UPDATE_BEFORE` 与 `UPDATE_AFTER` 合并为单条更新事件。 |
 | field.delimiter | String | 否 | `,` | `format = text` 时使用的字段分隔符。 |
 | producer.send.sync | Boolean | 否 | false | 是否同步发送消息。为 `false` 时异步发送。 |
 | exactly.once | Boolean | 否 | false | 是否通过 RocketMQ 事务生产者发送消息。 |
@@ -213,7 +214,7 @@ sink {
 
 ### 支持哪些消息体序列化格式？
 
-支持 `json` 和 `text` 格式。系统可将每行结构化数据解析为标准 JSON 对象或按指定分隔符拼接为纯文本字符串写入 RocketMQ。
+支持 `json`、`text`、`canal_json`、`debezium_json`、`ogg_json` 和 `maxwell_json` 格式。系统可将每行结构化数据解析为标准 JSON 对象、按指定分隔符拼接为纯文本字符串，或序列化为 CDC JSON 事件写入 RocketMQ。
 
 ## 变更日志
 
