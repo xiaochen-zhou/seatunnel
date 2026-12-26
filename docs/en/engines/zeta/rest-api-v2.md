@@ -1921,6 +1921,8 @@ The endpoint is registered on the same servlet context as every other REST endpo
 
 - `jobId`: required job identifier.
 
+> Retention note: monitor entries for `FINISHED` and `CANCELED` jobs are removed immediately, whereas entries for `FAILED` and `SAVEPOINT_DONE` jobs clear any residual in-progress entries and remain queryable until `history-job-expire-minutes` (default `1440`) elapses.
+
 #### Response Example
 
 ```json

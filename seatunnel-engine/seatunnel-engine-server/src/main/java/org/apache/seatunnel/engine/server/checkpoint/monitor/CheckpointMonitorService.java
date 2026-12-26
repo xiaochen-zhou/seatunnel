@@ -19,6 +19,7 @@ package org.apache.seatunnel.engine.server.checkpoint.monitor;
 
 import org.apache.seatunnel.shade.com.google.common.base.Strings;
 
+import org.apache.seatunnel.engine.common.config.server.ServerConfigOptions;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointHistoryEntry;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointInfo;
 import org.apache.seatunnel.engine.core.checkpoint.CheckpointOverview;
@@ -40,6 +41,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -48,12 +50,27 @@ public class CheckpointMonitorService {
 
     private final SeaTunnelEngineContext engineContext;
     private final int maxHistorySize;
+    private final int historyJobExpireMinutes;
 
     private volatile CheckpointOverviewStateStore overviewMap;
 
     public CheckpointMonitorService(SeaTunnelEngineContext engineContext, int maxHistorySize) {
+        this(
+                engineContext,
+                maxHistorySize,
+                ServerConfigOptions.MasterServerConfigOptions.HISTORY_JOB_EXPIRE_MINUTES
+                        .defaultValue());
+    }
+
+    /**
+     * @param historyJobExpireMinutes TTL in minutes for terminated jobs retained via {@link
+     *     #expireJob(long)}; values {@code <= 0} remove the entry immediately.
+     */
+    public CheckpointMonitorService(
+            SeaTunnelEngineContext engineContext, int maxHistorySize, int historyJobExpireMinutes) {
         this.engineContext = engineContext;
         this.maxHistorySize = maxHistorySize;
+        this.historyJobExpireMinutes = historyJobExpireMinutes;
     }
 
     private CheckpointOverviewStateStore getOverviewMap() {
@@ -193,6 +210,14 @@ public class CheckpointMonitorService {
 
     public void cleanupJob(long jobId) {
         getOverviewMap().remove(jobId);
+    }
+
+    public void expireJob(long jobId) {
+        if (historyJobExpireMinutes > 0) {
+            getOverviewMap().expire(jobId, historyJobExpireMinutes, TimeUnit.MINUTES);
+        } else {
+            cleanupJob(jobId);
+        }
     }
 
     public Optional<CheckpointOverview> getOverview(long jobId) {

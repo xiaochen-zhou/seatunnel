@@ -1894,6 +1894,8 @@ logger 会恢复到首次被覆盖之前的状态：配置文件中配置的级�
 
 路径参数 `jobId`：必填，作业 ID。
 
+> 保留说明：`FINISHED` 与 `CANCELED` 作业的 Checkpoint 监控记录会立即清理；`FAILED` 与 `SAVEPOINT_DONE` 作业会清空残留进行中记录，并按 `history-job-expire-minutes`（默认 `1440` 分钟）自动过期回收。
+
 #### 响应示例
 
 ```json

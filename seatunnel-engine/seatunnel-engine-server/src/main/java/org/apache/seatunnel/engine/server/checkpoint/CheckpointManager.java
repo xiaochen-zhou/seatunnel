@@ -356,9 +356,12 @@ public class CheckpointManager {
                 checkpointStorage.deleteCheckpoint(jobId + "");
             }
         }
-        if (checkpointMonitorService != null
-                && (jobStatus == JobStatus.FINISHED || jobStatus == JobStatus.CANCELED)) {
-            checkpointMonitorService.cleanupJob(jobId);
+        if (checkpointMonitorService != null) {
+            if (jobStatus == JobStatus.FINISHED || jobStatus == JobStatus.CANCELED) {
+                checkpointMonitorService.cleanupJob(jobId);
+            } else if (jobStatus != null && jobStatus.isEndState()) {
+                checkpointMonitorService.expireJob(jobId);
+            }
         }
     }
 
