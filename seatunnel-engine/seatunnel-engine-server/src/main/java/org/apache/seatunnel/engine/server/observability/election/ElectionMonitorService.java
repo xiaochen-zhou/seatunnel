@@ -19,7 +19,12 @@ package org.apache.seatunnel.engine.server.observability.election;
 
 import com.hazelcast.cluster.Address;
 import com.hazelcast.cluster.Member;
+import com.hazelcast.core.HazelcastException;
+import com.hazelcast.core.HazelcastInstanceNotActiveException;
+import com.hazelcast.core.MemberLeftException;
 import com.hazelcast.instance.impl.Node;
+import com.hazelcast.spi.exception.TargetDisconnectedException;
+import com.hazelcast.spi.exception.TargetNotMemberException;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Getter;
@@ -30,6 +35,9 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -39,26 +47,56 @@ import java.util.function.BooleanSupplier;
  * /cluster/election} across all members to detect no-master ({@code sum(activeMasterCount) == 0}),
  * split-brain ({@code sum(activeMasterCount) > 1}), master count degradation, stuck coordinator
  * activation, and slow failover job restoration.
+ *
+ * <p>Thread safety and timestamp semantics: all mutable state below is owned by this service and
+ * guarded by {@code synchronized (this)}. Every timestamp recorded or returned by this service
+ * ({@code generatedAt}, {@code startTimestamp}, {@code completedTimestamp}, {@code
+ * activationStartTimestamp}, {@code jobRestoreStartTimestamp}, and {@link ElectionEvent#timestamp})
+ * is measured from the serving node's local wall clock ({@link System#currentTimeMillis()}) when
+ * the local transition executes or the membership change is observed, rather than a cluster-wide
+ * synchronized clock.
  */
 public class ElectionMonitorService {
 
     public static final int DEFAULT_MAX_HISTORY_SIZE = 32;
 
+    private static final int MAX_CAUSE_UNWRAP_DEPTH = 8;
+
     private final Node node;
     private final int maxHistorySize;
     private final BooleanSupplier coordinatorActiveSupplier;
+
+    /** Guarded by {@code this}; newest-first bounded ring buffer of locally observed events. */
     private final Deque<ElectionEvent> history = new ArrayDeque<>();
 
+    /** Guarded by {@code this}; last master address observed from local Hazelcast membership. */
     private Address lastKnownMasterAddress;
+
+    /** Guarded by {@code this}; cumulative locally observed master address changes. */
     private long masterChanges;
 
+    /**
+     * Guarded by {@code this}; monotonically incremented on activation start, activation failure,
+     * and step-down to fence stale async callbacks from an earlier leadership term.
+     */
     private long generation;
+
+    /** Guarded by {@code this}; true while local coordinator activation is running. */
     private boolean activating;
+
+    /** Guarded by {@code this}; local epoch-ms start time of the current activation, or 0. */
     private long activationStartTimestamp;
+
+    /** Guarded by {@code this}; true while async master-switch job restoration is running. */
     private boolean jobRestoring;
+
+    /** Guarded by {@code this}; local epoch-ms start time of the current job restore, or 0. */
     private long jobRestoreStartTimestamp;
 
+    /** Guarded by {@code this}; latest completed or failed local activation record, or null. */
     private ActivationRecord latestActivation;
+
+    /** Guarded by {@code this}; latest completed or failed local job restore record, or null. */
     private JobRestoreRecord latestJobRestore;
 
     public ElectionMonitorService(Node node) {
@@ -132,7 +170,7 @@ public class ElectionMonitorService {
         }
         Address currentMaster = refreshMasterState();
         long durationMillis = Math.max(0L, failedTimestamp - startTimestamp);
-        String reason = formatFailureReason(cause);
+        FailureSummary failure = classifyFailure(cause, true);
         this.generation++;
         this.activating = false;
         this.activationStartTimestamp = 0L;
@@ -144,7 +182,8 @@ public class ElectionMonitorService {
                         .startTimestamp(startTimestamp)
                         .completedTimestamp(failedTimestamp)
                         .durationMillis(durationMillis)
-                        .failureReason(reason)
+                        .failureCode(failure.code)
+                        .failureReason(failure.summary)
                         .build();
         addHistory(
                 ElectionEvent.builder()
@@ -152,7 +191,8 @@ public class ElectionMonitorService {
                         .timestamp(failedTimestamp)
                         .masterAddress(formatAddress(currentMaster))
                         .durationMillis(durationMillis)
-                        .failureReason(reason)
+                        .failureCode(failure.code)
+                        .failureReason(failure.summary)
                         .build());
     }
 
@@ -192,10 +232,13 @@ public class ElectionMonitorService {
         boolean hasFailures = failedJobCount > 0;
         this.jobRestoring = false;
         this.jobRestoreStartTimestamp = 0L;
+        FailureReasonCode failureCode =
+                hasFailures ? FailureReasonCode.PARTIAL_JOB_RESTORE_FAILURE : null;
         String failureReason =
                 hasFailures
                         ? String.format(
-                                "%d job(s) failed during master switch restore", failedJobCount)
+                                "%d job(s) failed during master switch restore; see server logs for details",
+                                failedJobCount)
                         : null;
         this.latestJobRestore =
                 JobRestoreRecord.builder()
@@ -205,6 +248,7 @@ public class ElectionMonitorService {
                         .durationMillis(durationMillis)
                         .restoredJobCount(restoredJobCount)
                         .failedJobCount(failedJobCount)
+                        .failureCode(failureCode)
                         .failureReason(failureReason)
                         .build();
         addHistory(
@@ -218,6 +262,7 @@ public class ElectionMonitorService {
                         .durationMillis(durationMillis)
                         .restoredJobCount(restoredJobCount)
                         .failedJobCount(failedJobCount)
+                        .failureCode(failureCode)
                         .failureReason(failureReason)
                         .build());
     }
@@ -233,7 +278,7 @@ public class ElectionMonitorService {
             return;
         }
         long durationMillis = Math.max(0L, failedTimestamp - startTimestamp);
-        String reason = formatFailureReason(cause);
+        FailureSummary failure = classifyFailure(cause, false);
         this.jobRestoring = false;
         this.jobRestoreStartTimestamp = 0L;
         this.latestJobRestore =
@@ -244,7 +289,8 @@ public class ElectionMonitorService {
                         .durationMillis(durationMillis)
                         .restoredJobCount(restoredJobCount)
                         .failedJobCount(failedJobCount)
-                        .failureReason(reason)
+                        .failureCode(failure.code)
+                        .failureReason(failure.summary)
                         .build();
         addHistory(
                 ElectionEvent.builder()
@@ -254,7 +300,8 @@ public class ElectionMonitorService {
                         .durationMillis(durationMillis)
                         .restoredJobCount(restoredJobCount)
                         .failedJobCount(failedJobCount)
-                        .failureReason(reason)
+                        .failureCode(failure.code)
+                        .failureReason(failure.summary)
                         .build());
     }
 
@@ -358,14 +405,79 @@ public class ElectionMonitorService {
         return address.getHost() + ":" + address.getPort();
     }
 
-    private static String formatFailureReason(Throwable cause) {
-        if (cause == null) {
-            return null;
+    private static FailureSummary classifyFailure(Throwable cause, boolean activation) {
+        FailureReasonCode code = resolveFailureCode(cause);
+        String summary;
+        switch (code) {
+            case INTERRUPTED:
+                summary =
+                        activation
+                                ? "Coordinator activation interrupted; see server logs for details"
+                                : "Master-switch job restore interrupted; see server logs for details";
+                break;
+            case TIMEOUT:
+                summary =
+                        activation
+                                ? "Coordinator activation timed out; see server logs for details"
+                                : "Master-switch job restore timed out; see server logs for details";
+                break;
+            case CLUSTER_UNAVAILABLE:
+                summary =
+                        activation
+                                ? "Cluster membership unavailable during activation; see server logs for details"
+                                : "Cluster membership unavailable during job restore; see server logs for details";
+                break;
+            case INTERNAL_ERROR:
+            default:
+                summary =
+                        activation
+                                ? "Coordinator activation failed; see server logs for details"
+                                : "Master-switch job restore failed; see server logs for details";
+                break;
         }
-        String message = cause.getMessage();
-        return message == null || message.isEmpty()
-                ? cause.getClass().getSimpleName()
-                : cause.getClass().getSimpleName() + ": " + message;
+        return new FailureSummary(code, summary);
+    }
+
+    private static FailureReasonCode resolveFailureCode(Throwable cause) {
+        Throwable current = unwrapFailure(cause);
+        int depth = 0;
+        while (current != null && depth < MAX_CAUSE_UNWRAP_DEPTH) {
+            if (current instanceof InterruptedException) {
+                return FailureReasonCode.INTERRUPTED;
+            }
+            if (current instanceof TimeoutException) {
+                return FailureReasonCode.TIMEOUT;
+            }
+            if (current instanceof HazelcastInstanceNotActiveException
+                    || current instanceof MemberLeftException
+                    || current instanceof TargetNotMemberException
+                    || current instanceof TargetDisconnectedException
+                    || current instanceof HazelcastException) {
+                return FailureReasonCode.CLUSTER_UNAVAILABLE;
+            }
+            current = current.getCause();
+            depth++;
+        }
+        return FailureReasonCode.INTERNAL_ERROR;
+    }
+
+    private static Throwable unwrapFailure(Throwable cause) {
+        Throwable current = cause;
+        int depth = 0;
+        while (current != null
+                && depth < MAX_CAUSE_UNWRAP_DEPTH
+                && (current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+            depth++;
+        }
+        return current;
+    }
+
+    @AllArgsConstructor
+    private static final class FailureSummary {
+        private final FailureReasonCode code;
+        private final String summary;
     }
 
     public enum ElectionEventType {
@@ -381,6 +493,15 @@ public class ElectionMonitorService {
         SUCCEEDED,
         COMPLETED,
         FAILED
+    }
+
+    /** Bounded, public failure classification exposed by election REST endpoints. */
+    public enum FailureReasonCode {
+        INTERRUPTED,
+        TIMEOUT,
+        CLUSTER_UNAVAILABLE,
+        PARTIAL_JOB_RESTORE_FAILURE,
+        INTERNAL_ERROR
     }
 
     @Getter
@@ -399,6 +520,7 @@ public class ElectionMonitorService {
         private final long startTimestamp;
         private final long completedTimestamp;
         private final long durationMillis;
+        private final FailureReasonCode failureCode;
         private final String failureReason;
     }
 
@@ -411,6 +533,7 @@ public class ElectionMonitorService {
         private final long durationMillis;
         private final int restoredJobCount;
         private final int failedJobCount;
+        private final FailureReasonCode failureCode;
         private final String failureReason;
     }
 
@@ -424,6 +547,7 @@ public class ElectionMonitorService {
         private final Long durationMillis;
         private final Integer restoredJobCount;
         private final Integer failedJobCount;
+        private final FailureReasonCode failureCode;
         private final String failureReason;
     }
 

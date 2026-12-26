@@ -2117,15 +2117,15 @@ Each cluster member serves its own local, non-blocking view so monitoring system
 
 | Field | Description |
 | --- | --- |
-| `generatedAt` | Timestamp in epoch milliseconds when the serving node generated this response. Subtract `inProgress.activationStartTimestamp` or `inProgress.jobRestoreStartTimestamp` from `generatedAt` to measure in-progress duration without client-server clock skew. |
+| `generatedAt` | Node-local timestamp in epoch milliseconds when the serving node generated this response. All timestamps returned by `/cluster/election` and `/cluster/election/history` use the serving node's local wall clock. Subtract `inProgress.activationStartTimestamp` or `inProgress.jobRestoreStartTimestamp` from `generatedAt` to measure in-progress duration without client-server clock skew. |
 | `activeMasterCount` | `1` if the serving node is currently the active Hazelcast master, otherwise `0` (sum across all master nodes: `1` healthy, `0` no-master, `> 1` split-brain). |
 | `totalMasterCount` | Number of online master-eligible (non-lite) members currently visible in the cluster. |
 | `coordinatorActive` | Whether the local `CoordinatorService` has completed activation and is actively serving as coordinator (`false` on standby masters, worker nodes, or during activation retries). |
 | `masterAddress` | Current master address (`host:port`) observed by this node, or `null` when unknown. |
 | `masterChanges` | Cumulative count of observed master address transitions on this node. |
-| `latestActivation` | Most recent coordinator activation result (`status`, `startTimestamp`, `completedTimestamp`, `durationMillis`, optional `failureReason`), or `{}` before any activation occurs on this node. |
-| `latestJobRestore` | Most recent master-switch job restore result (`status`, `startTimestamp`, `completedTimestamp`, `durationMillis`, `restoredJobCount`, `failedJobCount`, optional `failureReason`), or `{}` before any restore completes on this node. |
-| `inProgress` | Ongoing failover flags (`activating`, `jobRestoring`) and their start timestamps (`activationStartTimestamp`, `jobRestoreStartTimestamp`) when active. |
+| `latestActivation` | Most recent coordinator activation result (`status`, `startTimestamp`, `completedTimestamp`, `durationMillis`, and on failure a structured `failureCode` plus bounded sanitized `failureReason`), or `{}` before any activation occurs on this node. Raw exception details remain in server logs. |
+| `latestJobRestore` | Most recent master-switch job restore result (`status`, `startTimestamp`, `completedTimestamp`, `durationMillis`, `restoredJobCount`, `failedJobCount`, and on failure a structured `failureCode` plus bounded sanitized `failureReason`), or `{}` before any restore completes on this node. Raw exception details remain in server logs. |
+| `inProgress` | Ongoing failover flags (`activating`, `jobRestoring`) and their node-local start timestamps (`activationStartTimestamp`, `jobRestoreStartTimestamp`) when active. |
 | `history` | Latest-first ring buffer of recent election events (default max `32`). |
 
 ### Get Cluster Election History
@@ -2173,13 +2173,14 @@ Each cluster member serves its own local, non-blocking view so monitoring system
 | Field | Description |
 | --- | --- |
 | `eventType` | Event type (`MASTER_CHANGED`, `ACTIVATION_SUCCEEDED`, `ACTIVATION_FAILED`, `STEPPED_DOWN`, `JOB_RESTORE_COMPLETED`, or `JOB_RESTORE_FAILED`). |
-| `timestamp` | Event timestamp in epoch milliseconds. |
+| `timestamp` | Node-local event timestamp in epoch milliseconds. |
 | `previousMasterAddress` | Previous master address (`host:port`), present on `MASTER_CHANGED` events. |
 | `masterAddress` | Current master address (`host:port`) observed when the event was recorded, optional. |
 | `durationMillis` | Operation duration in milliseconds, present on activation and job-restore events. |
 | `restoredJobCount` | Count of running jobs actually restored and re-enqueued, present on job-restore events. |
 | `failedJobCount` | Count of jobs that failed to restore, present on job-restore events. |
-| `failureReason` | Failure summary, present on `ACTIVATION_FAILED` and `JOB_RESTORE_FAILED` events. |
+| `failureCode` | Structured failure classification (`INTERRUPTED`, `TIMEOUT`, `CLUSTER_UNAVAILABLE`, `PARTIAL_JOB_RESTORE_FAILURE`, or `INTERNAL_ERROR`), present on `ACTIVATION_FAILED` and `JOB_RESTORE_FAILED` events. |
+| `failureReason` | Bounded, sanitized public failure summary, present on `ACTIVATION_FAILED` and `JOB_RESTORE_FAILED` events; raw exception details remain in server logs. |
 
 ------------------------------------------------------------------------------------------
 

@@ -700,6 +700,9 @@ public class CoordinatorService {
                                                     failedJobCount.get());
                                         }
                                     } catch (Throwable t) {
+                                        logger.severe(
+                                                "Failed to restore running jobs during master node switch.",
+                                                t);
                                         if (electionMonitor != null) {
                                             electionMonitor.onJobRestoreFailed(
                                                     activationGeneration,

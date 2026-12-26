@@ -20,6 +20,7 @@ package org.apache.seatunnel.engine.server.observability.election;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.ElectionEvent;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.ElectionEventType;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.ElectionOverviewSnapshot;
+import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.FailureReasonCode;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.OperationStatus;
 
 import org.junit.jupiter.api.Assertions;
@@ -28,6 +29,7 @@ import org.mockito.Mockito;
 
 import com.hazelcast.cluster.Address;
 import com.hazelcast.cluster.Member;
+import com.hazelcast.core.HazelcastInstanceNotActiveException;
 import com.hazelcast.instance.impl.Node;
 import com.hazelcast.internal.cluster.impl.ClusterServiceImpl;
 
@@ -35,6 +37,8 @@ import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 class ElectionMonitorServiceTest {
@@ -130,14 +134,21 @@ class ElectionMonitorServiceTest {
         Assertions.assertEquals(
                 1_000L, duringActivation.getInProgress().getActivationStartTimestamp());
 
-        service.onActivationFailed(gen1, 1_000L, 1_150L, new IllegalStateException("imap timeout"));
+        service.onActivationFailed(
+                gen1, 1_000L, 1_150L, new IllegalStateException("SENSITIVE_ACTIVATION_MARKER_123"));
         ElectionOverviewSnapshot afterFailure = service.getOverview();
         Assertions.assertFalse(afterFailure.getInProgress().isActivating());
         Assertions.assertEquals(
                 OperationStatus.FAILED, afterFailure.getLatestActivation().getStatus());
         Assertions.assertEquals(150L, afterFailure.getLatestActivation().getDurationMillis());
-        Assertions.assertTrue(
-                afterFailure.getLatestActivation().getFailureReason().contains("imap timeout"));
+        Assertions.assertEquals(
+                FailureReasonCode.INTERNAL_ERROR,
+                afterFailure.getLatestActivation().getFailureCode());
+        Assertions.assertFalse(
+                afterFailure
+                        .getLatestActivation()
+                        .getFailureReason()
+                        .contains("SENSITIVE_ACTIVATION_MARKER_123"));
 
         long gen2 = service.onActivationStarted(2_000L);
         service.onActivationCompleted(gen2, 2_000L, 2_250L);
@@ -253,6 +264,9 @@ class ElectionMonitorServiceTest {
                 OperationStatus.FAILED, partialFailure.getLatestJobRestore().getStatus());
         Assertions.assertEquals(2, partialFailure.getLatestJobRestore().getRestoredJobCount());
         Assertions.assertEquals(1, partialFailure.getLatestJobRestore().getFailedJobCount());
+        Assertions.assertEquals(
+                FailureReasonCode.PARTIAL_JOB_RESTORE_FAILURE,
+                partialFailure.getLatestJobRestore().getFailureCode());
         Assertions.assertTrue(
                 partialFailure
                         .getLatestJobRestore()
@@ -264,17 +278,84 @@ class ElectionMonitorServiceTest {
 
         service.onJobRestoreStarted(gen, 2_000L);
         service.onJobRestoreFailed(
-                gen, 2_000L, 2_500L, 1, 2, new IllegalStateException("imap down"));
+                gen,
+                2_000L,
+                2_500L,
+                1,
+                2,
+                new SyntheticConnectorFailureException(
+                        "jdbc:mysql://secret-host:3306/db?password=SENSITIVE_TOKEN_XYZ_98765"));
 
         ElectionOverviewSnapshot fatalFailure = service.getOverview();
         Assertions.assertEquals(
                 OperationStatus.FAILED, fatalFailure.getLatestJobRestore().getStatus());
         Assertions.assertEquals(1, fatalFailure.getLatestJobRestore().getRestoredJobCount());
         Assertions.assertEquals(2, fatalFailure.getLatestJobRestore().getFailedJobCount());
-        Assertions.assertTrue(
-                fatalFailure.getLatestJobRestore().getFailureReason().contains("imap down"));
+        Assertions.assertEquals(
+                FailureReasonCode.INTERNAL_ERROR,
+                fatalFailure.getLatestJobRestore().getFailureCode());
+        Assertions.assertFalse(
+                fatalFailure
+                        .getLatestJobRestore()
+                        .getFailureReason()
+                        .contains("SENSITIVE_TOKEN_XYZ_98765"));
+        Assertions.assertFalse(
+                fatalFailure
+                        .getLatestJobRestore()
+                        .getFailureReason()
+                        .contains("SyntheticConnectorFailureException"));
         Assertions.assertEquals(
                 ElectionEventType.JOB_RESTORE_FAILED,
                 fatalFailure.getHistory().get(0).getEventType());
+        Assertions.assertEquals(
+                FailureReasonCode.INTERNAL_ERROR,
+                fatalFailure.getHistory().get(0).getFailureCode());
+
+        // Classify well-known timeout, interrupt, and cluster availability exceptions safely.
+        long gen2 = service.onActivationStarted(3_000L);
+        service.onActivationFailed(
+                gen2,
+                3_000L,
+                3_100L,
+                new CompletionException(new TimeoutException("SENSITIVE_TIMEOUT_TOKEN")));
+        Assertions.assertEquals(
+                FailureReasonCode.TIMEOUT,
+                service.getOverview().getLatestActivation().getFailureCode());
+        Assertions.assertFalse(
+                service.getOverview()
+                        .getLatestActivation()
+                        .getFailureReason()
+                        .contains("SENSITIVE_TIMEOUT_TOKEN"));
+
+        long gen3 = service.onActivationStarted(4_000L);
+        service.onActivationFailed(
+                gen3, 4_000L, 4_100L, new HazelcastInstanceNotActiveException("SECRET_NODE_INFO"));
+        Assertions.assertEquals(
+                FailureReasonCode.CLUSTER_UNAVAILABLE,
+                service.getOverview().getLatestActivation().getFailureCode());
+        Assertions.assertFalse(
+                service.getOverview()
+                        .getLatestActivation()
+                        .getFailureReason()
+                        .contains("SECRET_NODE_INFO"));
+
+        long gen4 = service.onActivationStarted(5_000L);
+        service.onJobRestoreStarted(gen4, 5_010L);
+        service.onJobRestoreFailed(
+                gen4, 5_010L, 5_050L, 0, 1, new InterruptedException("SECRET_INTERRUPT_DETAIL"));
+        Assertions.assertEquals(
+                FailureReasonCode.INTERRUPTED,
+                service.getOverview().getLatestJobRestore().getFailureCode());
+        Assertions.assertFalse(
+                service.getOverview()
+                        .getLatestJobRestore()
+                        .getFailureReason()
+                        .contains("SECRET_INTERRUPT_DETAIL"));
+    }
+
+    private static final class SyntheticConnectorFailureException extends RuntimeException {
+        private SyntheticConnectorFailureException(String message) {
+            super(message);
+        }
     }
 }

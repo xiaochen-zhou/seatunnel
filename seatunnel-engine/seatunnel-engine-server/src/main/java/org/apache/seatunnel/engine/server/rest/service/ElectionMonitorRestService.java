@@ -87,6 +87,9 @@ public class ElectionMonitorRestService extends BaseService {
                         .add("startTimestamp", record.getStartTimestamp())
                         .add("completedTimestamp", record.getCompletedTimestamp())
                         .add("durationMillis", record.getDurationMillis());
+        if (record.getFailureCode() != null) {
+            object.add("failureCode", record.getFailureCode().name());
+        }
         if (record.getFailureReason() != null) {
             object.add("failureReason", record.getFailureReason());
         }
@@ -105,6 +108,9 @@ public class ElectionMonitorRestService extends BaseService {
                         .add("durationMillis", record.getDurationMillis())
                         .add("restoredJobCount", record.getRestoredJobCount())
                         .add("failedJobCount", record.getFailedJobCount());
+        if (record.getFailureCode() != null) {
+            object.add("failureCode", record.getFailureCode().name());
+        }
         if (record.getFailureReason() != null) {
             object.add("failureReason", record.getFailureReason());
         }
@@ -144,6 +150,9 @@ public class ElectionMonitorRestService extends BaseService {
         }
         if (event.getFailedJobCount() != null) {
             object.add("failedJobCount", event.getFailedJobCount());
+        }
+        if (event.getFailureCode() != null) {
+            object.add("failureCode", event.getFailureCode().name());
         }
         if (event.getFailureReason() != null) {
             object.add("failureReason", event.getFailureReason());

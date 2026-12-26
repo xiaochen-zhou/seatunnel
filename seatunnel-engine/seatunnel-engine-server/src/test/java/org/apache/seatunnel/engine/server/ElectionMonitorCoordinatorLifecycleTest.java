@@ -28,6 +28,7 @@ import org.apache.seatunnel.engine.server.common.statestore.EngineStateStores;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.ElectionEventType;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.ElectionOverviewSnapshot;
+import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.FailureReasonCode;
 import org.apache.seatunnel.engine.server.observability.election.ElectionMonitorService.OperationStatus;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManagerFactory;
@@ -207,10 +208,13 @@ class ElectionMonitorCoordinatorLifecycleTest {
             Assertions.assertNotNull(snapshot.getLatestActivation());
             Assertions.assertEquals(
                     OperationStatus.FAILED, snapshot.getLatestActivation().getStatus());
-            Assertions.assertTrue(
+            Assertions.assertEquals(
+                    FailureReasonCode.INTERNAL_ERROR,
+                    snapshot.getLatestActivation().getFailureCode());
+            Assertions.assertFalse(
                     snapshot.getLatestActivation()
                             .getFailureReason()
-                            .contains("AssertionError: metrics init error"));
+                            .contains("metrics init error"));
             Assertions.assertEquals(
                     ElectionEventType.ACTIVATION_FAILED,
                     snapshot.getHistory().get(0).getEventType());

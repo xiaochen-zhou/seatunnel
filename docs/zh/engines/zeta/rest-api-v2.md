@@ -2090,15 +2090,15 @@ Checkpoint 信息字段：
 
 | 字段 | 说明 |
 | --- | --- |
-| `generatedAt` | 当前节点生成本次响应时的毫秒时间戳；计算切主激活或作业恢复已持续时长时请用 `generatedAt - activationStartTimestamp` / `jobRestoreStartTimestamp`，避免客户端与服务端时钟偏差。 |
+| `generatedAt` | 当前节点生成本次响应时的本地毫秒时间戳（`/cluster/election` 与 `/cluster/election/history` 返回的所有时间戳均来自当前服务节点的本地时钟）；计算切主激活或作业恢复已持续时长时请用 `generatedAt - activationStartTimestamp` / `jobRestoreStartTimestamp`，避免客户端与服务端时钟偏差。 |
 | `activeMasterCount` | 当前节点是否为 Active Master（`1` 或 `0`；轮询全部 Master 节点求和：`= 1` 正常、`= 0` 无主、`> 1` 脑裂）。 |
 | `totalMasterCount` | 当前集群在线的总 Master 节点数（主 + 备，即非 lite 成员数量）。 |
 | `coordinatorActive` | 本地 `CoordinatorService` 是否已完成激活并处于就绪服务状态（备 Master、纯 Worker 节点或激活失败重试期间为 `false`）。 |
 | `masterAddress` | 当前节点观测到的 Master 地址（`host:port`），未知时为 `null`。 |
 | `masterChanges` | 当前节点观测到的累计换主次数。 |
-| `latestActivation` | 最近一次新主激活 `CoordinatorService` 的结果（`status`、`startTimestamp`、`completedTimestamp`、`durationMillis`、失败时含 `failureReason`），未发生过激活时为 `{}`。 |
-| `latestJobRestore` | 最近一次切主后恢复在跑作业的结果（`status`、`startTimestamp`、`completedTimestamp`、`durationMillis`、`restoredJobCount`、`failedJobCount`、失败时含 `failureReason`），未发生过恢复时为 `{}`。 |
-| `inProgress` | 当前是否正在切主（`activating`、`jobRestoring`），进行中时附带开始时间戳（`activationStartTimestamp`、`jobRestoreStartTimestamp`）。 |
+| `latestActivation` | 最近一次新主激活 `CoordinatorService` 的结果（`status`、`startTimestamp`、`completedTimestamp`、`durationMillis`，失败时含结构化 `failureCode` 与脱敏后的简短 `failureReason`），未发生过激活时为 `{}`；原始异常明细仅保留在服务端日志。 |
+| `latestJobRestore` | 最近一次切主后恢复在跑作业的结果（`status`、`startTimestamp`、`completedTimestamp`、`durationMillis`、`restoredJobCount`、`failedJobCount`，失败时含结构化 `failureCode` 与脱敏后的简短 `failureReason`），未发生过恢复时为 `{}`；原始异常明细仅保留在服务端日志。 |
+| `inProgress` | 当前是否正在切主（`activating`、`jobRestoring`），进行中时附带节点本地开始时间戳（`activationStartTimestamp`、`jobRestoreStartTimestamp`）。 |
 | `history` | 按时间倒序保留的最近选举与切主事件（默认最多 `32` 条）。 |
 
 ### 获取集群选举与切主历史
@@ -2146,13 +2146,14 @@ Checkpoint 信息字段：
 | 字段 | 说明 |
 | --- | --- |
 | `eventType` | 事件类型（`MASTER_CHANGED`、`ACTIVATION_SUCCEEDED`、`ACTIVATION_FAILED`、`STEPPED_DOWN`、`JOB_RESTORE_COMPLETED` 或 `JOB_RESTORE_FAILED`）。 |
-| `timestamp` | 事件时间戳（毫秒）。 |
+| `timestamp` | 节点本地事件时间戳（毫秒）。 |
 | `previousMasterAddress` | 切换前的 Master 地址（`host:port`），仅 `MASTER_CHANGED` 事件携带。 |
 | `masterAddress` | 记录该事件时观测到的当前 Master 地址（`host:port`），可选。 |
 | `durationMillis` | 操作耗时（毫秒），激活与作业恢复事件携带。 |
 | `restoredJobCount` | 实际恢复并重新入队的运行作业数，作业恢复事件携带。 |
 | `failedJobCount` | 恢复失败的作业数，作业恢复事件携带。 |
-| `failureReason` | 失败原因摘要，`ACTIVATION_FAILED` 与 `JOB_RESTORE_FAILED` 事件携带。 |
+| `failureCode` | 结构化失败分类码（`INTERRUPTED`、`TIMEOUT`、`CLUSTER_UNAVAILABLE`、`PARTIAL_JOB_RESTORE_FAILURE` 或 `INTERNAL_ERROR`），`ACTIVATION_FAILED` 与 `JOB_RESTORE_FAILED` 事件携带。 |
+| `failureReason` | 脱敏后的简短公开失败摘要，`ACTIVATION_FAILED` 与 `JOB_RESTORE_FAILED` 事件携带；原始异常明细仅保留在服务端日志。 |
 
 ------------------------------------------------------------------------------------------
 

@@ -179,8 +179,13 @@ public class ElectionMonitorRestServiceTest {
         when(node.isMaster()).thenReturn(true);
 
         ElectionMonitorService monitorService = new ElectionMonitorService(node, () -> true);
+        String sensitiveMarker = "SENSITIVE_CONNECTOR_CREDENTIAL_MARKER_9911";
         long gen1 = monitorService.onActivationStarted(1_000L);
-        monitorService.onActivationFailed(gen1, 1_000L, 1_100L, new IllegalStateException("retry"));
+        monitorService.onActivationFailed(
+                gen1,
+                1_000L,
+                1_100L,
+                new IllegalStateException("jdbc:postgresql://secret/db?pwd=" + sensitiveMarker));
         long gen2 = monitorService.onActivationStarted(1_150L);
         monitorService.onActivationCompleted(gen2, 1_150L, 1_200L);
         monitorService.onSteppedDown(2_000L);
@@ -193,7 +198,11 @@ public class ElectionMonitorRestServiceTest {
         StringWriter overviewWriter = new StringWriter();
         when(overviewResp.getWriter()).thenReturn(new PrintWriter(overviewWriter));
         new ElectionOverviewServlet(nodeEngine).service(overviewReq, overviewResp);
-        JsonObject overviewJson = Json.parse(overviewWriter.toString()).asObject();
+        String overviewPayload = overviewWriter.toString();
+        Assertions.assertFalse(
+                overviewPayload.contains(sensitiveMarker),
+                "REST overview must not expose raw exception details");
+        JsonObject overviewJson = Json.parse(overviewPayload).asObject();
         Assertions.assertTrue(overviewJson.getLong("generatedAt", 0L) > 0L);
         Assertions.assertEquals(1, overviewJson.getInt("activeMasterCount", -1));
         Assertions.assertEquals(3, overviewJson.getInt("totalMasterCount", -1));
@@ -212,11 +221,16 @@ public class ElectionMonitorRestServiceTest {
             StringWriter historyWriter = new StringWriter();
             when(historyResp.getWriter()).thenReturn(new PrintWriter(historyWriter));
             historyServlet.service(historyReq, historyResp);
-            JsonArray historyJson = Json.parse(historyWriter.toString()).asArray();
+            String historyPayload = historyWriter.toString();
+            Assertions.assertFalse(
+                    historyPayload.contains(sensitiveMarker),
+                    "REST history must not expose raw exception details");
+            JsonArray historyJson = Json.parse(historyPayload).asArray();
             Assertions.assertEquals(1, historyJson.size());
-            Assertions.assertEquals(
-                    "ACTIVATION_FAILED",
-                    historyJson.get(0).asObject().getString("eventType", null));
+            JsonObject failedEvent = historyJson.get(0).asObject();
+            Assertions.assertEquals("ACTIVATION_FAILED", failedEvent.getString("eventType", null));
+            Assertions.assertEquals("INTERNAL_ERROR", failedEvent.getString("failureCode", null));
+            Assertions.assertNotNull(failedEvent.getString("failureReason", null));
         } finally {
             Locale.setDefault(previousLocale);
         }
