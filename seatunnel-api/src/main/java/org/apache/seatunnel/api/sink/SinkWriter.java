@@ -114,6 +114,24 @@ public interface SinkWriter<T, CommitInfoT, StateT> {
         MetricsContext getMetricsContext();
 
         /**
+         * Resolves a table/component metric scope suffix, appending replica isolation when multiple
+         * sink replicas share one task {@link MetricsContext}.
+         */
+        default String resolveMetricScope(String baseScope) {
+            return baseScope;
+        }
+
+        /**
+         * Creates a non-null scoped {@link MetricsContext.Scope} with prefix and replica-safe table
+         * scope so connectors can register metrics without null checks and release them via {@link
+         * MetricsContext.Scope#close()}.
+         */
+        default MetricsContext.Scope metricScope(String prefix, String tableScope) {
+            return MetricsContext.orNoop(getMetricsContext())
+                    .scope(prefix, resolveMetricScope(tableScope));
+        }
+
+        /**
          * Get the {@link EventListener} of this writer.
          *
          * @return

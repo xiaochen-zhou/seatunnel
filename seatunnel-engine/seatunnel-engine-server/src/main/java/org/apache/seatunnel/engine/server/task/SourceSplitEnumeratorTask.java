@@ -99,6 +99,7 @@ public class SourceSplitEnumeratorTask<SplitT extends SourceSplit> extends Coord
     public void init() throws Exception {
         currState = SeaTunnelTaskState.INIT;
         super.init();
+        setConnectorMetricTags("source", source.getName(), "enumerator");
         readerRegisterComplete = false;
         log.info(
                 "starting seatunnel source split enumerator task, source name: "

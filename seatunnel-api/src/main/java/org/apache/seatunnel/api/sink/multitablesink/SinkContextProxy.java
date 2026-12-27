@@ -45,6 +45,14 @@ public class SinkContextProxy implements SinkWriter.Context {
         return index;
     }
 
+    public int getReplicaNum() {
+        return replicaNum;
+    }
+
+    public int getReplicaIndex() {
+        return replicaNum > 1 ? Math.floorMod(index, replicaNum) : 0;
+    }
+
     @Override
     public int getNumberOfParallelSubtasks() {
         return context.getNumberOfParallelSubtasks() * replicaNum;
@@ -53,6 +61,14 @@ public class SinkContextProxy implements SinkWriter.Context {
     @Override
     public MetricsContext getMetricsContext() {
         return context.getMetricsContext();
+    }
+
+    @Override
+    public String resolveMetricScope(String baseScope) {
+        if (baseScope == null || baseScope.isEmpty() || replicaNum <= 1) {
+            return baseScope;
+        }
+        return baseScope + ".replica" + getReplicaIndex();
     }
 
     @Override

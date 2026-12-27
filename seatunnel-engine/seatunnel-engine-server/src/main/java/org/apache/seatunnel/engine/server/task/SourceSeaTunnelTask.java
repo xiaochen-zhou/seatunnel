@@ -110,7 +110,10 @@ public class SourceSeaTunnelTask<T, SplitT extends SourceSplit> extends SeaTunne
                     new SeaTunnelSourceCollector<>(
                             checkpointLock,
                             outputs,
-                            this.getMetricsContext(),
+                            createConnectorMetricsContext(
+                                    "source",
+                                    sourceFlow.getAction().getName(),
+                                    String.valueOf(indexID)),
                             FlowControlStrategy.fromMap(envOption),
                             sourceProducedType,
                             tablePaths,

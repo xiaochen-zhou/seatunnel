@@ -4,6 +4,12 @@
 
 ## dev
 
+### Zeta：连接器作用域运行时指标需要集群同版本协调升级
+
+- **行为变更**：内置连接器计数器与速率指标（如 `SourceReceivedCount`、`SinkWriteCount`）现在保存在 `SeaTunnelMetricsContext.scopedContexts` 中，以便共享同一任务的多个 Source/Sink 携带独立的连接器身份标签。`TaskLocation`、`SeaTunnelMetricsContext` 与 `MultiTableSinkAggregatedCommitter` 均保留了原有的 `serialVersionUID`，混版节点互读不会抛出 `InvalidClassException`。
+- **影响**：在混版 Zeta 集群中，若旧版本节点对 `ReportMetricsOperation` 或 `metricsSnapshotStore` 中的 `SeaTunnelMetricsContext` 执行反序列化并重新写出，Java 标准反序列化会忽略其不识别的 `scopedContexts` 字段，导致这些连接器作用域的运行时计数器回退为 `0`。业务数据以及 Checkpoint/Savepoint 状态不受影响。
+- **迁移指南**：请对所有 Zeta Master 与 Worker 节点执行同版本协调升级（有界任务先跑完，流式任务先做 Savepoint 停机再升级），避免长期混版运行；升级过程中不要依赖旧版本节点持久化的运行时指标快照保留连接器作用域计数。
+
 ### IoTDB 与 IoTDBv2：`zone_id` 应用于时间戳转换
 
 - **行为变更**：显式配置的 Sink `zone_id` 现在既设置 IoTDB 客户端会话时区，也决定如何将 SeaTunnel `TIMESTAMP`（`LocalDateTime`）转换为纪元毫秒值。此前，即使客户端配置了其他时区，转换也始终使用 UTC。影响范围包括两个连接器的时间戳键，以及 IoTDBv2 表模型的 TIME 和 TIMESTAMP FIELD 列。两个 Source 现在都支持可选的 `zone_id`，按该时区将纪元毫秒值转换为 `TIMESTAMP`，并设置客户端会话时区。

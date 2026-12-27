@@ -137,6 +137,11 @@ public interface SourceReader<T, SplitT extends SourceSplit>
         /** @return metricsContext of this reader. */
         MetricsContext getMetricsContext();
 
+        /** Creates a non-null scoped {@link MetricsContext.Scope} for this reader. */
+        default MetricsContext.Scope metricScope(String prefix, String tableScope) {
+            return MetricsContext.orNoop(getMetricsContext()).scope(prefix, tableScope);
+        }
+
         /**
          * Get the {@link EventListener} of this reader.
          *

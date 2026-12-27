@@ -911,37 +911,68 @@ public class TaskExecutionService implements DynamicMetricsProvider {
             contextMap.putAll(finishedExecutionContexts);
             contextMap.putAll(executionContexts);
             contextMap.forEach(
-                    (taskGroupLocation, taskGroupContext) -> {
-                        MetricDescriptor copy2 =
-                                copy1.copy()
-                                        .withTag(TASK_GROUP_LOCATION, taskGroupLocation.toString())
-                                        .withTag(
-                                                JOB_ID,
-                                                String.valueOf(taskGroupLocation.getJobId()))
-                                        .withTag(
-                                                PIPELINE_ID,
-                                                String.valueOf(taskGroupLocation.getPipelineId()))
-                                        .withTag(
-                                                TASK_GROUP_ID,
-                                                String.valueOf(taskGroupLocation.getTaskGroupId()));
-                        taskGroupContext
-                                .getTaskGroup()
-                                .getTasks()
-                                .forEach(
-                                        task -> {
-                                            Long taskID = task.getTaskID();
-                                            MetricDescriptor copy3 =
-                                                    copy2.copy()
-                                                            .withTag(
-                                                                    TASK_ID,
-                                                                    String.valueOf(taskID));
-                                            task.provideDynamicMetrics(copy3, context);
-                                        });
-                    });
+                    (taskGroupLocation, taskGroupContext) ->
+                            collectTaskGroupMetrics(
+                                    copy1, taskGroupLocation, taskGroupContext, context));
         } catch (Throwable t) {
             logger.warning("Dynamic metric collection failed", t);
             throw t;
         }
+    }
+
+    /**
+     * Collects dynamic metrics only for the requested {@code targetTaskGroups} so querying a single
+     * job's metrics does not invoke connector gauge callbacks on unrelated jobs running on the same
+     * worker.
+     */
+    public void provideDynamicMetricsForTaskGroups(
+            Collection<TaskGroupLocation> targetTaskGroups,
+            MetricDescriptor descriptor,
+            MetricsCollectionContext context) {
+        if (targetTaskGroups == null || targetTaskGroups.isEmpty()) {
+            return;
+        }
+        try {
+            MetricDescriptor copy1 =
+                    descriptor.copy().withTag(MetricTags.SERVICE, this.getClass().getSimpleName());
+            for (TaskGroupLocation taskGroupLocation : targetTaskGroups) {
+                TaskGroupContext taskGroupContext = executionContexts.get(taskGroupLocation);
+                if (taskGroupContext == null) {
+                    taskGroupContext = finishedExecutionContexts.get(taskGroupLocation);
+                }
+                if (taskGroupContext == null) {
+                    continue;
+                }
+                collectTaskGroupMetrics(copy1, taskGroupLocation, taskGroupContext, context);
+            }
+        } catch (Throwable t) {
+            logger.warning("Targeted dynamic metric collection failed", t);
+            throw t;
+        }
+    }
+
+    private void collectTaskGroupMetrics(
+            MetricDescriptor serviceDescriptor,
+            TaskGroupLocation taskGroupLocation,
+            TaskGroupContext taskGroupContext,
+            MetricsCollectionContext context) {
+        MetricDescriptor copy2 =
+                serviceDescriptor
+                        .copy()
+                        .withTag(TASK_GROUP_LOCATION, taskGroupLocation.toString())
+                        .withTag(JOB_ID, String.valueOf(taskGroupLocation.getJobId()))
+                        .withTag(PIPELINE_ID, String.valueOf(taskGroupLocation.getPipelineId()))
+                        .withTag(TASK_GROUP_ID, String.valueOf(taskGroupLocation.getTaskGroupId()));
+        taskGroupContext
+                .getTaskGroup()
+                .getTasks()
+                .forEach(
+                        task -> {
+                            Long taskID = task.getTaskID();
+                            MetricDescriptor copy3 =
+                                    copy2.copy().withTag(TASK_ID, String.valueOf(taskID));
+                            task.provideDynamicMetrics(copy3, context);
+                        });
     }
 
     private void updateMetricsContextInImap() {

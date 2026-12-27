@@ -17,6 +17,9 @@
 
 package org.apache.seatunnel.connectors.seatunnel.starrocks.client;
 
+import org.apache.seatunnel.api.common.metrics.AbstractMetricsContext;
+import org.apache.seatunnel.api.common.metrics.Gauge;
+import org.apache.seatunnel.api.common.metrics.MetricsContext;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.config.SinkConfig;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.exception.StarRocksConnectorErrorCode;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.exception.StarRocksConnectorException;
@@ -26,10 +29,13 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.any;
@@ -282,5 +288,116 @@ public class StarRocksSinkManagerTest {
         doReturn(true).when(mockStreamLoadVisitor).doStreamLoad(any());
         assertDoesNotThrow(() -> sinkManager.flush());
         assertEquals(1, labelSequence.get());
+    }
+
+    @Test
+    void testStarRocksSinkMetricsTrackBufferRetriesLatencyAndCleanUpOnScopeClose()
+            throws Exception {
+        class CapturingMetricsContext extends AbstractMetricsContext {
+            Map<String, Gauge<?>> gauges() {
+                return getGauges();
+            }
+        }
+
+        CapturingMetricsContext rootMetrics = new CapturingMetricsContext();
+        MetricsContext.Scope scope = rootMetrics.scope("starrocks.sink", "test_db.orders");
+        StarRocksSinkManager meteredManager =
+                new StarRocksSinkManager(mockSinkConfig, null, mockStreamLoadVisitor, scope);
+
+        // Buffered metrics reflect unwritten rows and bytes before flush
+        meteredManager.write("row-1");
+        meteredManager.write("row-2");
+        assertEquals(
+                2L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.bufferedRows#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertEquals(
+                10L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.bufferedBytes#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertEquals(
+                0L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.pendingFlushRows#test_db.orders")
+                        .getValue()
+                        .longValue());
+
+        // First attempt fails -> retry succeeds -> retry + success + latency histogram recorded
+        when(mockStreamLoadVisitor.doStreamLoad(any())).thenReturn(false).thenReturn(true);
+        meteredManager.flush();
+
+        assertEquals(
+                0L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.bufferedRows#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertEquals(
+                2L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.lastFlushRows#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertEquals(
+                10L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.lastFlushBytes#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertEquals(
+                1L,
+                rootMetrics.counter("starrocks.sink.flushRetryCount#test_db.orders").getCount());
+        assertEquals(
+                1L,
+                rootMetrics.counter("starrocks.sink.flushSuccessCount#test_db.orders").getCount());
+        assertEquals(
+                0L,
+                rootMetrics.counter("starrocks.sink.flushFailureCount#test_db.orders").getCount());
+        assertEquals(
+                1L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.flushDurationMs.count#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertNotNull(
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.flushDurationMs.p99#test_db.orders")
+                        .getValue());
+
+        // Exhausting retries retains pendingFlushRows and increments flushFailureCount
+        when(mockStreamLoadVisitor.doStreamLoad(any())).thenReturn(false);
+        meteredManager.write("row-3");
+        assertThrows(StarRocksConnectorException.class, meteredManager::flush);
+        assertEquals(
+                1L,
+                rootMetrics
+                        .gauges()
+                        .get("starrocks.sink.pendingFlushRows#test_db.orders")
+                        .getValue()
+                        .longValue());
+        assertEquals(
+                1L,
+                rootMetrics.counter("starrocks.sink.flushFailureCount#test_db.orders").getCount());
+
+        // Closing the scoped MetricsContext unregisters all StarRocks gauges and histograms
+        scope.close();
+        assertFalse(rootMetrics.gauges().containsKey("starrocks.sink.bufferedRows#test_db.orders"));
+        assertFalse(
+                rootMetrics
+                        .gauges()
+                        .containsKey("starrocks.sink.flushDurationMs.p99#test_db.orders"));
+        assertTrue(rootMetrics.gauges().isEmpty());
     }
 }

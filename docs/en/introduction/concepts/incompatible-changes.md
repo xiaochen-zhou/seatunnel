@@ -5,6 +5,12 @@ You need to check this document before you upgrade to related version.
 
 ## dev
 
+### Zeta: connector-scoped runtime metrics require homogeneous cluster upgrades
+
+- **Behavior change**: Built-in connector counters and meters (such as `SourceReceivedCount` and `SinkWriteCount`) are now stored inside `SeaTunnelMetricsContext.scopedContexts` so multiple sources or sinks sharing a task carry independent connector identity tags. `TaskLocation`, `SeaTunnelMetricsContext`, and `MultiTableSinkAggregatedCommitter` retain their legacy `serialVersionUID` values so mixed-version wire deserialization does not fail with `InvalidClassException`.
+- **Impact**: In a mixed-version Zeta cluster, if an older node deserializes and re-serializes a `ReportMetricsOperation` or `metricsSnapshotStore` entry, standard Java serialization ignores the unknown `scopedContexts` field, resetting those scoped runtime counters to `0` on subsequent reads. Business records and checkpoint/savepoint state are unaffected.
+- **Migration Guide**: Perform a coordinated upgrade of all Zeta master and worker nodes together (finish bounded jobs or stop streaming jobs with savepoint before upgrading) instead of running a mixed-version cluster. Do not rely on runtime metric snapshots persisted by an older node to preserve connector-scoped counters across the upgrade.
+
 ### IoTDB and IoTDBv2: `zone_id` applies to timestamp conversion
 
 - **Behavior change**: An explicit sink `zone_id` now controls conversion of SeaTunnel `TIMESTAMP` (`LocalDateTime`) values to epoch milliseconds as well as the IoTDB client session. Previously, conversion always used UTC even when a different client time zone was configured. This affects the timestamp key in both connectors and the table-model TIME and TIMESTAMP FIELD columns in IoTDBv2. Both sources now accept the optional `zone_id` to convert epoch milliseconds to `TIMESTAMP` using the same zone and configure the client session.

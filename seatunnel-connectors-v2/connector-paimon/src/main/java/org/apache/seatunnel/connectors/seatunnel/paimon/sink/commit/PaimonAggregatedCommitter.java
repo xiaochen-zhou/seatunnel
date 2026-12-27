@@ -22,6 +22,7 @@ import org.apache.seatunnel.api.sink.SupportMultiTableSinkAggregatedCommitter;
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonHadoopConfiguration;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorErrorCode;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorException;
+import org.apache.seatunnel.connectors.seatunnel.paimon.metrics.SeaTunnelPaimonMetricRegistry;
 import org.apache.seatunnel.connectors.seatunnel.paimon.security.PaimonSecurityContext;
 
 import org.apache.paimon.table.FileStoreTable;
@@ -49,10 +50,24 @@ public class PaimonAggregatedCommitter
 
     private final FileStoreTable table;
 
+    private transient SeaTunnelPaimonMetricRegistry metricRegistry;
+
+    private transient Map<String, TableCommitImpl> tableCommits;
+
     public PaimonAggregatedCommitter(
             Table table, PaimonHadoopConfiguration paimonHadoopConfiguration) {
         this.table = (FileStoreTable) table;
         PaimonSecurityContext.shouldEnableKerberos(paimonHadoopConfiguration);
+    }
+
+    @Override
+    public void init(Context context) {
+        init();
+        if (context != null && context.getMetricsContext() != null) {
+            this.metricRegistry =
+                    new SeaTunnelPaimonMetricRegistry(
+                            context.getMetricsContext(), table.fullName());
+        }
     }
 
     @Override
@@ -65,7 +80,7 @@ public class PaimonAggregatedCommitter
     }
 
     private void commit(String commitUser, List<PaimonAggregatedCommitInfo> aggregatedCommitInfo) {
-        try (TableCommitImpl tableCommit = table.newCommit(commitUser)) {
+        try {
             PaimonSecurityContext.runSecured(
                     () -> {
                         log.debug("Trying to commit states streaming mode");
@@ -80,13 +95,43 @@ public class PaimonAggregatedCommitter
                                                 Collectors.toMap(
                                                         Map.Entry::getKey, Map.Entry::getValue));
                         if (!committablesMap.isEmpty()) {
-                            tableCommit.filterAndCommit(committablesMap);
+                            getOrCreateTableCommit(commitUser).filterAndCommit(committablesMap);
                         }
                         return null;
                     });
         } catch (Exception e) {
+            closeTableCommit(commitUser);
             throw new PaimonConnectorException(
                     PaimonConnectorErrorCode.TABLE_WRITE_COMMIT_FAILED, e);
+        }
+    }
+
+    private TableCommitImpl getOrCreateTableCommit(String commitUser) {
+        if (tableCommits == null) {
+            tableCommits = new HashMap<>();
+        }
+        return tableCommits.computeIfAbsent(
+                commitUser,
+                user -> {
+                    TableCommitImpl commit = table.newCommit(user);
+                    if (metricRegistry != null) {
+                        commit.withMetricRegistry(metricRegistry);
+                    }
+                    return commit;
+                });
+    }
+
+    private void closeTableCommit(String commitUser) {
+        if (tableCommits == null) {
+            return;
+        }
+        TableCommitImpl commit = tableCommits.remove(commitUser);
+        if (commit != null) {
+            try {
+                commit.close();
+            } catch (Exception e) {
+                log.warn("Failed to close Paimon TableCommitImpl for user {}", commitUser, e);
+            }
         }
     }
 
@@ -138,5 +183,22 @@ public class PaimonAggregatedCommitter
     }
 
     @Override
-    public void close() throws IOException {}
+    public void close() throws IOException {
+        try {
+            if (tableCommits != null) {
+                for (TableCommitImpl commit : tableCommits.values()) {
+                    try {
+                        commit.close();
+                    } catch (Exception e) {
+                        log.warn("Failed to close Paimon TableCommitImpl", e);
+                    }
+                }
+                tableCommits.clear();
+            }
+        } finally {
+            if (metricRegistry != null) {
+                metricRegistry.close();
+            }
+        }
+    }
 }
