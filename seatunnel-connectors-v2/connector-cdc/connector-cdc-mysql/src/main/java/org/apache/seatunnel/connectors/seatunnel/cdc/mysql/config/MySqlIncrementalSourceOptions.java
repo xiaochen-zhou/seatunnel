@@ -17,6 +17,8 @@
 
 package org.apache.seatunnel.connectors.seatunnel.cdc.mysql.config;
 
+import org.apache.seatunnel.shade.com.fasterxml.jackson.core.type.TypeReference;
+
 import org.apache.seatunnel.api.configuration.Option;
 import org.apache.seatunnel.api.configuration.Options;
 import org.apache.seatunnel.api.configuration.SingleChoiceOption;
@@ -27,8 +29,24 @@ import org.apache.seatunnel.connectors.cdc.base.option.StartupMode;
 import org.apache.seatunnel.connectors.cdc.base.option.StopMode;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 
 public class MySqlIncrementalSourceOptions extends JdbcSourceOptions implements CatalogOptions {
+
+    public static final String INSTANCE_ID_METADATA_KEY = "InstanceId";
+
+    public static final Option<List<Map<String, Object>>> INSTANCES =
+            Options.key("instances")
+                    .type(new TypeReference<List<Map<String, Object>>>() {})
+                    .noDefaultValue()
+                    .withDescription(
+                            "List of physical MySQL instance configurations for multi-instance CDC reading. "
+                                    + "Each entry must specify 'url' (or 'base-url') and may specify 'id' "
+                                    + "(defaults to 'instance-<index>') as well as per-instance overrides such as "
+                                    + "'username', 'password', 'server-id', 'database-names', 'table-names', "
+                                    + "'table-pattern', 'table-names-config', 'server-time-zone', 'debezium', "
+                                    + "and 'startup.*'/'stop.*' options. Mutually exclusive with top-level 'url'.");
 
     public static final Option<Boolean> INT_TYPE_NARROWING =
             Options.key("int_type_narrowing")
