@@ -55,9 +55,12 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.io.Closeable;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -66,6 +69,8 @@ import static org.apache.seatunnel.api.table.factory.FactoryUtil.discoverFactory
 @Slf4j
 public class PaimonCatalog implements Catalog, PaimonTable {
     private static final String DEFAULT_DATABASE = "default";
+    private static final String HIVE_ALREADY_EXISTS_EXCEPTION =
+            "org.apache.hadoop.hive.metastore.api.AlreadyExistsException";
 
     private final String catalogName;
     private final ReadonlyConfig readonlyConfig;
@@ -217,8 +222,41 @@ public class PaimonCatalog implements Catalog, PaimonTable {
                 catalog.createDatabase(tablePath.getDatabaseName(), ignoreIfExists);
             }
         } catch (org.apache.paimon.catalog.Catalog.DatabaseAlreadyExistException e) {
-            throw new DatabaseAlreadyExistException(this.catalogName, tablePath.getDatabaseName());
+            if (!ignoreIfExists) {
+                throw new DatabaseAlreadyExistException(
+                        this.catalogName, tablePath.getDatabaseName(), e);
+            }
+        } catch (RuntimeException e) {
+            // Paimon's HiveCatalog#createDatabaseImpl wraps Hive Metastore's
+            // AlreadyExistsException in RuntimeException instead of mapping it to
+            // DatabaseAlreadyExistException (e.g. under concurrent createDatabase calls after
+            // AbstractCatalog#createDatabase's non-atomic getDatabase check). Restore the
+            // already-exists semantics here using class-name matching because hive-metastore is
+            // not a compile dependency of connector-paimon and is absent for non-Hive catalogs.
+            if (isHiveAlreadyExistsException(e)) {
+                if (ignoreIfExists) {
+                    log.info(
+                            "Database {} already exists in Hive metastore, ignore.",
+                            tablePath.getDatabaseName());
+                    return;
+                }
+                throw new DatabaseAlreadyExistException(
+                        this.catalogName, tablePath.getDatabaseName(), e);
+            }
+            throw e;
         }
+    }
+
+    private static boolean isHiveAlreadyExistsException(Throwable throwable) {
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Throwable current = throwable;
+        while (current != null && visited.add(current)) {
+            if (HIVE_ALREADY_EXISTS_EXCEPTION.equals(current.getClass().getName())) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     @Override
