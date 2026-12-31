@@ -80,6 +80,9 @@ public class EngineConfig {
     private boolean classloaderCacheMode =
             ServerConfigOptions.CLASSLOADER_CACHE_MODE.defaultValue();
 
+    private boolean classloaderCacheHotReload =
+            ServerConfigOptions.CLASSLOADER_CACHE_HOT_RELOAD.defaultValue();
+
     private QueueType queueType =
             ServerConfigOptions.WorkerServerConfigOptions.QUEUE_TYPE.defaultValue();
 

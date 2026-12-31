@@ -177,7 +177,9 @@ public class SeaTunnelServer
 
         classLoaderService =
                 new DefaultClassLoaderService(
-                        seaTunnelConfig.getEngineConfig().isClassloaderCacheMode(), nodeEngine);
+                        seaTunnelConfig.getEngineConfig().isClassloaderCacheMode(),
+                        seaTunnelConfig.getEngineConfig().isClassloaderCacheHotReload(),
+                        nodeEngine);
 
         eventService = new EventService(nodeEngine);
 

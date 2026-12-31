@@ -35,6 +35,15 @@ public class ServerConfigOptions {
                     .withDescription(
                             "Whether to use classloader cache mode. With cache mode, all jobs share the same classloader if the jars are the same");
 
+    public static final Option<Boolean> CLASSLOADER_CACHE_HOT_RELOAD =
+            Options.key("classloader-cache-hot-reload")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to detect connector jar updates on disk when classloader-cache-mode is enabled, "
+                                    + "creating a new classloader generation for new jobs while keeping running jobs pinned "
+                                    + "to their previous generation until released.");
+
     public static final Option<Boolean> STAIN_TRACE_ENABLED =
             Options.key("stain-trace-enabled")
                     .booleanType()

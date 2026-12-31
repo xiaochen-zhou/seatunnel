@@ -28,7 +28,9 @@ import org.junit.jupiter.api.Test;
 import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.client.config.YamlClientConfigBuilder;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 import static com.hazelcast.internal.config.DeclarativeConfigUtil.YAML_ACCEPTED_SUFFIXES;
 
@@ -47,6 +49,8 @@ public class YamlSeaTunnelConfigParserTest {
         Assertions.assertNotNull(config);
 
         Assertions.assertEquals(1, config.getEngineConfig().getBackupCount());
+        Assertions.assertTrue(config.getEngineConfig().isClassloaderCacheMode());
+        Assertions.assertFalse(config.getEngineConfig().isClassloaderCacheHotReload());
 
         Assertions.assertEquals(2, config.getEngineConfig().getPrintExecutionInfoInterval());
 
@@ -207,5 +211,34 @@ public class YamlSeaTunnelConfigParserTest {
                 config.getEngineConfig().getHttpConfig().getKeyStorePath());
         Assertions.assertEquals(
                 "123456", config.getEngineConfig().getHttpConfig().getKeyStorePassword());
+    }
+
+    @Test
+    public void testClassloaderCacheHotReloadConfig() {
+        String enabledYaml =
+                "seatunnel:\n"
+                        + "  engine:\n"
+                        + "    classloader-cache-mode: true\n"
+                        + "    classloader-cache-hot-reload: true\n";
+        SeaTunnelConfig enabledConfig =
+                new YamlSeaTunnelConfigBuilder(
+                                new ByteArrayInputStream(
+                                        enabledYaml.getBytes(StandardCharsets.UTF_8)))
+                        .build();
+        Assertions.assertTrue(enabledConfig.getEngineConfig().isClassloaderCacheMode());
+        Assertions.assertTrue(enabledConfig.getEngineConfig().isClassloaderCacheHotReload());
+
+        String disabledYaml =
+                "seatunnel:\n"
+                        + "  engine:\n"
+                        + "    classloader-cache-mode: true\n"
+                        + "    classloader-cache-hot-reload: false\n";
+        SeaTunnelConfig disabledConfig =
+                new YamlSeaTunnelConfigBuilder(
+                                new ByteArrayInputStream(
+                                        disabledYaml.getBytes(StandardCharsets.UTF_8)))
+                        .build();
+        Assertions.assertTrue(disabledConfig.getEngineConfig().isClassloaderCacheMode());
+        Assertions.assertFalse(disabledConfig.getEngineConfig().isClassloaderCacheHotReload());
     }
 }
