@@ -1545,37 +1545,48 @@ public class CoordinatorService {
     }
 
     public PassiveCompletableFuture<Void> savePoint(long jobId) {
-        CompletableFuture<Void> voidCompletableFuture = new CompletableFuture<>();
-        if (!runningJobMasterMap.containsKey(jobId)) {
+        JobMaster targetJobMaster = runningJobMasterMap.get(jobId);
+        if (targetJobMaster == null) {
+            CompletableFuture<Void> voidCompletableFuture = new CompletableFuture<>();
             SavePointFailedException exception =
                     new SavePointFailedException(
                             "The job with id '" + jobId + "' not running, save point failed");
             logger.warning(exception);
             voidCompletableFuture.completeExceptionally(exception);
-        } else {
-            voidCompletableFuture =
-                    new PassiveCompletableFuture<>(
-                            CompletableFuture.supplyAsync(
-                                    () -> {
-                                        JobMaster runningJobMaster = runningJobMasterMap.get(jobId);
-                                        if (!runningJobMaster.savePoint().join()) {
-                                            throw new SavePointFailedException(
-                                                    "The job with id '"
-                                                            + jobId
-                                                            + "' save point failed");
-                                        }
-                                        try {
-                                            waitForJobComplete(jobId).get();
-                                        } catch (Throwable e) {
-                                            logger.warning(
-                                                    String.format(
-                                                            "The job with id '%s' waiting state complete failed",
-                                                            jobId));
-                                        }
-                                        return null;
-                                    },
-                                    executorService));
+            return new PassiveCompletableFuture<>(voidCompletableFuture);
         }
+        if (targetJobMaster.isCheckpointDisabled()) {
+            logger.info(
+                    String.format(
+                            "Job %s has checkpoint disabled; delegating stop-with-savepoint to cancelJob",
+                            jobId));
+            return cancelJob(jobId);
+        }
+        CompletableFuture<Void> voidCompletableFuture =
+                CompletableFuture.supplyAsync(
+                        () -> {
+                            JobMaster runningJobMaster = runningJobMasterMap.get(jobId);
+                            if (runningJobMaster == null) {
+                                throw new SavePointFailedException(
+                                        "The job with id '"
+                                                + jobId
+                                                + "' not running, save point failed");
+                            }
+                            if (!runningJobMaster.savePoint().join()) {
+                                throw new SavePointFailedException(
+                                        "The job with id '" + jobId + "' save point failed");
+                            }
+                            try {
+                                waitForJobComplete(jobId).get();
+                            } catch (Throwable e) {
+                                logger.warning(
+                                        String.format(
+                                                "The job with id '%s' waiting state complete failed",
+                                                jobId));
+                            }
+                            return null;
+                        },
+                        executorService);
         return new PassiveCompletableFuture<>(voidCompletableFuture);
     }
 
