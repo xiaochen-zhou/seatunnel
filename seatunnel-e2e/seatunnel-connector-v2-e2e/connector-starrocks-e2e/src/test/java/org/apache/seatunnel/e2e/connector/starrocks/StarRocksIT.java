@@ -51,7 +51,6 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -247,8 +246,6 @@ public class StarRocksIT extends TestSuiteBase implements TestResource {
 
     private static List<SeaTunnelRow> generateTestDataSet() {
 
-        // Make the 100-row Stream Load batch exceed the 64 KiB write buffer.
-        String payload = String.join("", Collections.nCopies(100, "STRING_COL"));
         List<SeaTunnelRow> rows = new ArrayList<>();
         for (int i = 0; i < 100; i++) {
             SeaTunnelRow row =
@@ -265,7 +262,7 @@ public class StarRocksIT extends TestSuiteBase implements TestResource {
                                 Integer.parseInt("1"),
                                 "a",
                                 "VARCHAR_COL",
-                                payload,
+                                "STRING_COL".repeat(100),
                                 "2022-08-13 17:35:59",
                                 "2022-08-13"
                             });

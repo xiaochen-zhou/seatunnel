@@ -209,20 +209,20 @@ public class StarRocksStreamLoadVisitor {
     }
 
     /** Stream the same buffered rows again on FE redirects without copying the whole batch. */
-    private HttpEntity joinRows(List<byte[]> rows, long totalBytes) {
+    private HttpEntity joinRows(List<byte[]> rows, Long totalBytes) {
         checkBatchMaxBytes(totalBytes, rows.size());
         boolean json = SinkConfig.StreamLoadFormat.JSON.equals(sinkConfig.getLoadFormat());
-        byte[] rowDelimiter;
+        byte[] lineDelimiter;
         long contentLength;
         if (json) {
-            rowDelimiter = new byte[] {','};
+            lineDelimiter = new byte[] {','};
             contentLength = totalBytes + (rows.isEmpty() ? 2L : rows.size() + 1L);
         } else {
             Map<String, Object> props = sinkConfig.getStreamLoadProps();
-            rowDelimiter =
+            lineDelimiter =
                     StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
                             .getBytes(StandardCharsets.UTF_8);
-            contentLength = totalBytes + (long) rows.size() * rowDelimiter.length;
+            contentLength = totalBytes + (long) rows.size() * lineDelimiter.length;
         }
         int bufferSize = (int) Math.max(1, Math.min(contentLength, MAX_WRITE_BUFFER_SIZE));
         return new EntityTemplate(
@@ -236,7 +236,7 @@ public class StarRocksStreamLoadVisitor {
                         buffer.write(row);
                         remaining--;
                         if (!json || remaining > 0) {
-                            buffer.write(rowDelimiter);
+                            buffer.write(lineDelimiter);
                         }
                     }
                     if (json) {
