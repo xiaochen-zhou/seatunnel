@@ -236,7 +236,11 @@ public class StarRocksStreamLoadVisitor {
                         buffer.write(row);
                         remaining--;
                         if (!json || remaining > 0) {
-                            buffer.write(lineDelimiter);
+                            if (lineDelimiter.length == 1) {
+                                buffer.write(lineDelimiter[0]);
+                            } else {
+                                buffer.write(lineDelimiter);
+                            }
                         }
                     }
                     if (json) {

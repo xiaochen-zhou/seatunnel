@@ -145,6 +145,7 @@ public class StarRocksStreamLoadVisitorTest {
     void writesRepeatableCsvWithTrailingDelimiter() throws IOException {
         SinkConfig config = createSinkConfig();
         when(config.getLoadFormat()).thenReturn(SinkConfig.StreamLoadFormat.CSV);
+        assertRepeatableBody(config, "甲\n乙\n", "甲", "乙");
         when(config.getStreamLoadProps())
                 .thenReturn(Collections.singletonMap("row_delimiter", "\\x0D0A"));
         assertRepeatableBody(config, "甲\r\n乙\r\n", "甲", "乙");
