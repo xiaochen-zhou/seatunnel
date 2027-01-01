@@ -208,18 +208,23 @@ public class StarRocksStreamLoadVisitor {
         return null;
     }
 
-    private byte[] getCsvRowDelimiter() {
-        Map<String, Object> props = sinkConfig.getStreamLoadProps();
-        return StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
-                .getBytes(StandardCharsets.UTF_8);
-    }
-
     /** Stream the same buffered rows again on FE redirects without copying the whole batch. */
     private HttpEntity joinRows(List<byte[]> rows, long totalBytes) {
-        long contentLength = checkBatchMaxBytes(totalBytes, rows.size());
-        int bufferSize = (int) Math.max(1, Math.min(contentLength, MAX_WRITE_BUFFER_SIZE));
+        checkBatchMaxBytes(totalBytes, rows.size());
         boolean json = SinkConfig.StreamLoadFormat.JSON.equals(sinkConfig.getLoadFormat());
-        byte[] rowDelimiter = json ? new byte[] {','} : getCsvRowDelimiter();
+        byte[] rowDelimiter;
+        long contentLength;
+        if (json) {
+            rowDelimiter = new byte[] {','};
+            contentLength = totalBytes + (rows.isEmpty() ? 2L : rows.size() + 1L);
+        } else {
+            Map<String, Object> props = sinkConfig.getStreamLoadProps();
+            rowDelimiter =
+                    StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
+                            .getBytes(StandardCharsets.UTF_8);
+            contentLength = totalBytes + (long) rows.size() * rowDelimiter.length;
+        }
+        int bufferSize = (int) Math.max(1, Math.min(contentLength, MAX_WRITE_BUFFER_SIZE));
         return new EntityTemplate(
                 output -> {
                     BufferedOutputStream buffer = new BufferedOutputStream(output, bufferSize);
@@ -432,19 +437,22 @@ public class StarRocksStreamLoadVisitor {
         return headerMap;
     }
 
-    long checkBatchMaxBytes(long batchMaxBytes, long batchMaxRows) {
-        long framingBytes;
+    void checkBatchMaxBytes(long batchMaxBytes, long batchMaxRows) {
+        long batchMaxBytesLimit;
         if (SinkConfig.StreamLoadFormat.CSV.equals(sinkConfig.getLoadFormat())) {
-            framingBytes = batchMaxRows * getCsvRowDelimiter().length;
+            Map<String, Object> props = sinkConfig.getStreamLoadProps();
+            byte[] lineDelimiter =
+                    StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
+                            .getBytes(StandardCharsets.UTF_8);
+            batchMaxBytesLimit = Integer.MAX_VALUE - batchMaxRows * lineDelimiter.length;
         } else if (SinkConfig.StreamLoadFormat.JSON.equals(sinkConfig.getLoadFormat())) {
-            framingBytes = batchMaxRows == 0 ? 2 : batchMaxRows + 1;
+            batchMaxBytesLimit = Integer.MAX_VALUE - (batchMaxRows == 0 ? 2 : batchMaxRows + 1);
         } else {
             throw new StarRocksConnectorException(
                     StarRocksConnectorErrorCode.FLUSH_DATA_FAILED,
                     "Failed to join rows data, unsupported `format` from stream load properties:");
         }
 
-        long batchMaxBytesLimit = Integer.MAX_VALUE - framingBytes;
         if (batchMaxBytes > batchMaxBytesLimit) {
             throw new StarRocksConnectorException(
                     StarRocksConnectorErrorCode.FLUSH_DATA_FAILED,
@@ -453,6 +461,5 @@ public class StarRocksStreamLoadVisitor {
                                     + "please reset the batch_max_bytes.",
                             batchMaxBytes, batchMaxBytesLimit));
         }
-        return batchMaxBytes + framingBytes;
     }
 }
