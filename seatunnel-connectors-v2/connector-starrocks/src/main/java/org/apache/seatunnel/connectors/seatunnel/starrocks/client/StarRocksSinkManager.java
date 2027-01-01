@@ -129,6 +129,7 @@ public class StarRocksSinkManager {
                                 sinkConfig.getDatabase(), sinkConfig.getTable(), tuple.getLabel()));
             } catch (Exception e) {
                 log.warn("Writing records to StarRocks failed, retry times = {}", i, e);
+                starrocksStreamLoadVisitor.advanceHostAfterFailure();
 
                 if (i >= sinkConfig.getMaxRetries()) {
                     throw new StarRocksConnectorException(

@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -299,6 +301,26 @@ public class StarRocksStreamLoadVisitorTest {
 
         assertTrue(visitor.doStreamLoad(createFlushTuple()));
         verify(httpHelper, never()).doHttpGet(anyString(), any(), anyInt());
+    }
+
+    @Test
+    void retriesOnNextFrontendAndKeepsItAfterSuccess() throws IOException {
+        SinkConfig config = createSinkConfig();
+        when(config.getNodeUrls()).thenReturn(Arrays.asList("fe1:8030", "fe2:8030"));
+        when(config.getMaxRetries()).thenReturn(1);
+        when(config.getBatchMaxSize()).thenReturn(1);
+        HttpHelper http = mock(HttpHelper.class);
+        when(http.tryHttpConnection(anyString())).thenReturn(true);
+        when(http.doHttpPut(contains("fe1"), any(), any())).thenReturn(createLoadResult("Fail"));
+        when(http.doHttpPut(contains("fe2"), any(), any())).thenReturn(createLoadResult("Success"));
+        TableSchema schema = createTableSchema();
+        StarRocksStreamLoadVisitor visitor = new StarRocksStreamLoadVisitor(config, schema, http);
+        StarRocksSinkManager manager = new StarRocksSinkManager(config, schema, visitor);
+
+        manager.write("{}");
+        manager.write("{}");
+        verify(http).doHttpPut(contains("fe1:8030"), any(), any());
+        verify(http, times(2)).doHttpPut(contains("fe2:8030"), any(), any());
     }
 
     /**

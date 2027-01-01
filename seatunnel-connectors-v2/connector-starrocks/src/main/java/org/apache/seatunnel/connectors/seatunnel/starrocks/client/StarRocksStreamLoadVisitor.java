@@ -193,6 +193,10 @@ public class StarRocksStreamLoadVisitor {
         return true;
     }
 
+    void advanceHostAfterFailure() {
+        pos++;
+    }
+
     private String getAvailableHost() {
         List<String> hostList = sinkConfig.getNodeUrls();
         long tmp = pos + hostList.size();
