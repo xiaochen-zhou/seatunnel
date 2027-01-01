@@ -145,8 +145,13 @@ public class HttpHelper {
         }
     }
 
-    @SuppressWarnings("unchecked")
     public Map<String, Object> doHttpPut(String url, byte[] data, Map<String, String> header)
+            throws IOException {
+        return doHttpPut(url, new ByteArrayEntity(data), header);
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> doHttpPut(String url, HttpEntity entity, Map<String, String> header)
             throws IOException {
         final HttpClientBuilder httpClientBuilder =
                 HttpClients.custom()
@@ -172,7 +177,7 @@ public class HttpHelper {
                     httpPut.setHeader(entry.getKey(), String.valueOf(entry.getValue()));
                 }
             }
-            httpPut.setEntity(new ByteArrayEntity(data));
+            httpPut.setEntity(entity);
             httpPut.setConfig(
                     RequestConfig.custom()
                             .setSocketTimeout(sinkConfig.getHttpSocketTimeout())

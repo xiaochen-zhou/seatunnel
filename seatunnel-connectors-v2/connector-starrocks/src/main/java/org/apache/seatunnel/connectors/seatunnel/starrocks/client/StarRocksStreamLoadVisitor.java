@@ -27,12 +27,14 @@ import org.apache.seatunnel.connectors.seatunnel.starrocks.serialize.StarRocksDe
 import org.apache.seatunnel.connectors.seatunnel.starrocks.serialize.StarRocksSinkOP;
 
 import org.apache.commons.codec.binary.Base64;
+import org.apache.http.HttpEntity;
+import org.apache.http.entity.EntityTemplate;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -45,6 +47,7 @@ public class StarRocksStreamLoadVisitor {
     private static final Logger LOG = LoggerFactory.getLogger(StarRocksStreamLoadVisitor.class);
 
     private final HttpHelper httpHelper;
+    private static final int MAX_WRITE_BUFFER_SIZE = 64 * 1024;
     private static final int MAX_SLEEP_TIME = 5;
     private static final long DEFAULT_LABEL_STATE_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(3);
 
@@ -205,42 +208,42 @@ public class StarRocksStreamLoadVisitor {
         return null;
     }
 
-    private byte[] joinRows(List<byte[]> rows, Long totalBytes) {
-        checkBatchMaxBytes(totalBytes, rows.size());
-        if (SinkConfig.StreamLoadFormat.CSV.equals(sinkConfig.getLoadFormat())) {
-            Map<String, Object> props = sinkConfig.getStreamLoadProps();
-            byte[] lineDelimiter =
-                    StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
-                            .getBytes(StandardCharsets.UTF_8);
-            ByteBuffer bos =
-                    ByteBuffer.allocate(totalBytes.intValue() + rows.size() * lineDelimiter.length);
-            for (byte[] row : rows) {
-                bos.put(row);
-                bos.put(lineDelimiter);
-            }
-            return bos.array();
-        }
+    private byte[] getCsvRowDelimiter() {
+        Map<String, Object> props = sinkConfig.getStreamLoadProps();
+        return StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
+                .getBytes(StandardCharsets.UTF_8);
+    }
 
-        if (SinkConfig.StreamLoadFormat.JSON.equals(sinkConfig.getLoadFormat())) {
-            ByteBuffer bos =
-                    ByteBuffer.allocate(
-                            totalBytes.intValue() + (rows.isEmpty() ? 2 : rows.size() + 1));
-            bos.put("[".getBytes(StandardCharsets.UTF_8));
-            byte[] jsonDelimiter = ",".getBytes(StandardCharsets.UTF_8);
-            boolean isFirstElement = true;
-            for (byte[] row : rows) {
-                if (!isFirstElement) {
-                    bos.put(jsonDelimiter);
-                }
-                bos.put(row);
-                isFirstElement = false;
+    /** Stream the same buffered rows again on FE redirects without copying the whole batch. */
+    private HttpEntity joinRows(List<byte[]> rows, long totalBytes) {
+        long contentLength = checkBatchMaxBytes(totalBytes, rows.size());
+        int bufferSize = (int) Math.max(1, Math.min(contentLength, MAX_WRITE_BUFFER_SIZE));
+        boolean json = SinkConfig.StreamLoadFormat.JSON.equals(sinkConfig.getLoadFormat());
+        byte[] rowDelimiter = json ? new byte[] {','} : getCsvRowDelimiter();
+        return new EntityTemplate(
+                output -> {
+                    BufferedOutputStream buffer = new BufferedOutputStream(output, bufferSize);
+                    if (json) {
+                        buffer.write('[');
+                    }
+                    int remaining = rows.size();
+                    for (byte[] row : rows) {
+                        buffer.write(row);
+                        remaining--;
+                        if (!json || remaining > 0) {
+                            buffer.write(rowDelimiter);
+                        }
+                    }
+                    if (json) {
+                        buffer.write(']');
+                    }
+                    buffer.flush();
+                }) {
+            @Override
+            public long getContentLength() {
+                return contentLength;
             }
-            bos.put("]".getBytes(StandardCharsets.UTF_8));
-            return bos.array();
-        }
-        throw new StarRocksConnectorException(
-                StarRocksConnectorErrorCode.FLUSH_DATA_FAILED,
-                "Failed to join rows data, unsupported `format` from stream load properties:");
+        };
     }
 
     /**
@@ -429,22 +432,19 @@ public class StarRocksStreamLoadVisitor {
         return headerMap;
     }
 
-    void checkBatchMaxBytes(long batchMaxBytes, long batchMaxRows) {
-        long batchMaxBytesLimit;
+    long checkBatchMaxBytes(long batchMaxBytes, long batchMaxRows) {
+        long framingBytes;
         if (SinkConfig.StreamLoadFormat.CSV.equals(sinkConfig.getLoadFormat())) {
-            Map<String, Object> props = sinkConfig.getStreamLoadProps();
-            byte[] lineDelimiter =
-                    StarRocksDelimiterParser.parse((String) props.get("row_delimiter"), "\n")
-                            .getBytes(StandardCharsets.UTF_8);
-            batchMaxBytesLimit = Integer.MAX_VALUE - batchMaxRows * lineDelimiter.length;
+            framingBytes = batchMaxRows * getCsvRowDelimiter().length;
         } else if (SinkConfig.StreamLoadFormat.JSON.equals(sinkConfig.getLoadFormat())) {
-            batchMaxBytesLimit = Integer.MAX_VALUE - (batchMaxRows == 0 ? 2 : batchMaxRows + 1);
+            framingBytes = batchMaxRows == 0 ? 2 : batchMaxRows + 1;
         } else {
             throw new StarRocksConnectorException(
                     StarRocksConnectorErrorCode.FLUSH_DATA_FAILED,
                     "Failed to join rows data, unsupported `format` from stream load properties:");
         }
 
+        long batchMaxBytesLimit = Integer.MAX_VALUE - framingBytes;
         if (batchMaxBytes > batchMaxBytesLimit) {
             throw new StarRocksConnectorException(
                     StarRocksConnectorErrorCode.FLUSH_DATA_FAILED,
@@ -453,5 +453,6 @@ public class StarRocksStreamLoadVisitor {
                                     + "please reset the batch_max_bytes.",
                             batchMaxBytes, batchMaxBytesLimit));
         }
+        return batchMaxBytes + framingBytes;
     }
 }

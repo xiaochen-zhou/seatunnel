@@ -21,17 +21,24 @@ import org.apache.seatunnel.api.table.catalog.TableSchema;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.config.SinkConfig;
 import org.apache.seatunnel.connectors.seatunnel.starrocks.exception.StarRocksConnectorException;
 
-import org.junit.jupiter.api.Test;
+import org.apache.http.HttpEntity;
 
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -126,6 +133,54 @@ public class StarRocksStreamLoadVisitorTest {
                 });
     }
 
+    @Test
+    void writesRepeatableJsonArray() throws IOException {
+        SinkConfig config = createSinkConfig();
+        assertRepeatableBody(config, "[]");
+        assertRepeatableBody(config, "[{}]", "{}");
+        assertRepeatableBody(config, "[{\"id\":\"甲\"},{}]", "{\"id\":\"甲\"}", "{}");
+    }
+
+    @Test
+    void writesRepeatableCsvWithTrailingDelimiter() throws IOException {
+        SinkConfig config = createSinkConfig();
+        when(config.getLoadFormat()).thenReturn(SinkConfig.StreamLoadFormat.CSV);
+        when(config.getStreamLoadProps())
+                .thenReturn(Collections.singletonMap("row_delimiter", "\\x0D0A"));
+        assertRepeatableBody(config, "甲\r\n乙\r\n", "甲", "乙");
+        when(config.getStreamLoadProps())
+                .thenReturn(Collections.singletonMap("row_delimiter", "§"));
+        assertRepeatableBody(config, "甲§乙§", "甲", "乙");
+    }
+
+    private void assertRepeatableBody(SinkConfig config, String expected, String... records)
+            throws IOException {
+        HttpHelper httpHelper = mock(HttpHelper.class);
+        when(httpHelper.tryHttpConnection(anyString())).thenReturn(true);
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
+                .thenReturn(createLoadResult("Success"));
+        StarRocksStreamLoadVisitor visitor =
+                new StarRocksStreamLoadVisitor(config, createTableSchema(), httpHelper);
+        List<byte[]> rows = new ArrayList<>();
+        for (String record : records) {
+            rows.add(record.getBytes(StandardCharsets.UTF_8));
+        }
+        long bytes = rows.stream().mapToLong(row -> row.length).sum();
+        visitor.doStreamLoad(new StarRocksFlushTuple("test-label", bytes, rows));
+
+        ArgumentCaptor<HttpEntity> captor = ArgumentCaptor.forClass(HttpEntity.class);
+        verify(httpHelper).doHttpPut(anyString(), captor.capture(), any());
+        HttpEntity body = captor.getValue();
+        byte[] expectedBytes = expected.getBytes(StandardCharsets.UTF_8);
+        assertTrue(body.isRepeatable());
+        assertEquals(expectedBytes.length, body.getContentLength());
+        for (int i = 0; i < 2; i++) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            body.writeTo(output);
+            assertArrayEquals(expectedBytes, output.toByteArray());
+        }
+    }
+
     /**
      * Verifies that Publish Timeout is resolved through the label state instead of being trusted as
      * success.
@@ -140,7 +195,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Publish Timeout"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "VISIBLE");
@@ -163,7 +218,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Publish Timeout"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "ABORTED");
@@ -189,7 +244,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Publish Timeout"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "PREPARE");
@@ -215,7 +270,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "VISIBLE");
@@ -240,7 +295,8 @@ public class StarRocksStreamLoadVisitorTest {
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
         Map<String, Object> loadResult = createLoadResult("Fail");
         loadResult.put("Message", "Label [test-label] has already been used");
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any())).thenReturn(loadResult);
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
+                .thenReturn(loadResult);
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "ABORTED");
         when(httpHelper.doHttpGet(anyString(), any(), anyInt())).thenReturn(labelState);
@@ -264,7 +320,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "PREPARE");
@@ -292,7 +348,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Success"));
         StarRocksStreamLoadVisitor visitor =
                 new StarRocksStreamLoadVisitor(sinkConfig, createTableSchema(), httpHelper);
@@ -309,7 +365,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "COMMITTED");
@@ -332,7 +388,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "UNKNOWN");
@@ -360,7 +416,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Mystery"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "VISIBLE");
@@ -383,7 +439,8 @@ public class StarRocksStreamLoadVisitorTest {
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
         Map<String, Object> loadResult = createLoadResult("Fail");
         loadResult.put("Message", "Invalid row format");
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any())).thenReturn(loadResult);
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
+                .thenReturn(loadResult);
         StarRocksStreamLoadVisitor visitor =
                 new StarRocksStreamLoadVisitor(sinkConfig, createTableSchema(), httpHelper);
 
@@ -403,7 +460,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> preparing = new HashMap<>();
         preparing.put("state", "PREPARE");
@@ -426,7 +483,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> preparing = new HashMap<>();
         preparing.put("state", "PREPARE");
@@ -449,7 +506,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Label Already Exists"));
         Map<String, Object> preparing = new HashMap<>();
         preparing.put("state", "PREPARE");
@@ -475,7 +532,7 @@ public class StarRocksStreamLoadVisitorTest {
         when(sinkConfig.getLabelStateTimeoutMs()).thenReturn(300L);
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Publish Timeout"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "PREPARE");
@@ -503,7 +560,7 @@ public class StarRocksStreamLoadVisitorTest {
         SinkConfig sinkConfig = createSinkConfig();
         HttpHelper httpHelper = mock(HttpHelper.class);
         when(httpHelper.tryHttpConnection("http://localhost:8030")).thenReturn(true);
-        when(httpHelper.doHttpPut(anyString(), any(byte[].class), any()))
+        when(httpHelper.doHttpPut(anyString(), any(HttpEntity.class), any()))
                 .thenReturn(createLoadResult("Publish Timeout"));
         Map<String, Object> labelState = new HashMap<>();
         labelState.put("state", "VISIBLE");
