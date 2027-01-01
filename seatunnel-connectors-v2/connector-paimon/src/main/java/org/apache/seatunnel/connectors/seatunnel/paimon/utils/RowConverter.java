@@ -25,6 +25,7 @@ import org.apache.seatunnel.api.table.type.MapType;
 import org.apache.seatunnel.api.table.type.SeaTunnelDataType;
 import org.apache.seatunnel.api.table.type.SeaTunnelRow;
 import org.apache.seatunnel.api.table.type.SeaTunnelRowType;
+import org.apache.seatunnel.api.table.type.SqlType;
 import org.apache.seatunnel.common.exception.CommonError;
 import org.apache.seatunnel.connectors.seatunnel.paimon.config.PaimonBaseOptions;
 import org.apache.seatunnel.connectors.seatunnel.paimon.exception.PaimonConnectorErrorCode;
@@ -45,6 +46,7 @@ import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalArraySerializer;
 import org.apache.paimon.data.serializer.InternalMapSerializer;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.data.serializer.Serializer;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -55,21 +57,35 @@ import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.DateTimeUtils;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /** The converter for converting {@link InternalRow} and {@link SeaTunnelRow} */
 public class RowConverter {
+
+    private static final int STRING_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.STRING());
+    private static final int BOOLEAN_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.BOOLEAN());
+    private static final int TINYINT_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.TINYINT());
+    private static final int SMALLINT_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.SMALLINT());
+    private static final int INT_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.INT());
+    private static final int BIGINT_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.BIGINT());
+    private static final int FLOAT_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.FLOAT());
+    private static final int DOUBLE_ARRAY_ELEMENT_SIZE =
+            BinaryArray.calculateFixLengthPartSize(DataTypes.DOUBLE());
 
     private RowConverter() {}
 
@@ -148,89 +164,65 @@ public class RowConverter {
      */
     public static BinaryArray reconvert(
             String fieldName, Object array, SeaTunnelDataType<?> dataType) {
-        int length = ((Object[]) array).length;
+        Object[] elements = (Object[]) array;
+        int length = elements.length;
         BinaryArray binaryArray = new BinaryArray();
         BinaryArrayWriter binaryArrayWriter;
         switch (dataType.getSqlType()) {
             case STRING:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.STRING()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeString(
-                            i, BinaryString.fromString((String) ((Object[]) array)[i]));
+                        new BinaryArrayWriter(binaryArray, length, STRING_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeString(i, BinaryString.fromString((String) elements[i]));
                 }
                 break;
             case BOOLEAN:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.BOOLEAN()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeBoolean(i, (Boolean) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, BOOLEAN_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeBoolean(i, (Boolean) elements[i]);
                 }
                 break;
             case TINYINT:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.TINYINT()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeByte(i, (Byte) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, TINYINT_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeByte(i, (Byte) elements[i]);
                 }
                 break;
             case SMALLINT:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.SMALLINT()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeShort(i, (Short) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, SMALLINT_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeShort(i, (Short) elements[i]);
                 }
                 break;
             case INT:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.INT()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeInt(i, (Integer) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, INT_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeInt(i, (Integer) elements[i]);
                 }
                 break;
             case BIGINT:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.BIGINT()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeLong(i, (Long) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, BIGINT_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeLong(i, (Long) elements[i]);
                 }
                 break;
             case FLOAT:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.FLOAT()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeFloat(i, (Float) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, FLOAT_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeFloat(i, (Float) elements[i]);
                 }
                 break;
             case DOUBLE:
                 binaryArrayWriter =
-                        new BinaryArrayWriter(
-                                binaryArray,
-                                length,
-                                BinaryArray.calculateFixLengthPartSize(DataTypes.DOUBLE()));
-                for (int i = 0; i < ((Object[]) array).length; i++) {
-                    binaryArrayWriter.writeDouble(i, (Double) ((Object[]) array)[i]);
+                        new BinaryArrayWriter(binaryArray, length, DOUBLE_ARRAY_ELEMENT_SIZE);
+                for (int i = 0; i < length; i++) {
+                    binaryArrayWriter.writeDouble(i, (Double) elements[i]);
                 }
                 break;
             default:
@@ -252,6 +244,23 @@ public class RowConverter {
      */
     public static SeaTunnelRow convert(
             InternalRow rowData, SeaTunnelRowType seaTunnelRowType, TableSchema tableSchema) {
+        return convert(
+                rowData, seaTunnelRowType, resolveReadMapping(seaTunnelRowType, tableSchema));
+    }
+
+    /**
+     * Convert Paimon row {@link InternalRow} to {@link SeaTunnelRow} using a precomputed {@link
+     * ReadMapping}.
+     *
+     * @param rowData Paimon row object
+     * @param seaTunnelRowType SeaTunnel row type
+     * @param readMapping Precomputed read metadata for timestamp precisions and nested {@code ROW}
+     *     fields
+     * @return SeaTunnel row
+     */
+    public static SeaTunnelRow convert(
+            InternalRow rowData, SeaTunnelRowType seaTunnelRowType, ReadMapping readMapping) {
+        ReadMapping resolvedMapping = readMapping != null ? readMapping : ReadMapping.EMPTY;
         Object[] objects = new Object[seaTunnelRowType.getTotalFields()];
         for (int i = 0; i < objects.length; i++) {
             // judge the field is or not equals null
@@ -302,30 +311,15 @@ public class RowConverter {
                     objects[i] = DateTimeUtils.toLocalDate(dateInt);
                     break;
                 case TIMESTAMP:
-                    int precision = TimestampType.DEFAULT_PRECISION;
-                    Optional<DataField> precisionOptional =
-                            tableSchema.fields().stream()
-                                    .filter(dataField -> dataField.name().equals(fieldName))
-                                    .findFirst();
-                    if (precisionOptional.isPresent()) {
-                        precision = ((TimestampType) precisionOptional.get().type()).getPrecision();
-                    }
+                    int precision =
+                            resolvedMapping.timestampPrecision(i, TimestampType.DEFAULT_PRECISION);
                     Timestamp timestamp = rowData.getTimestamp(i, precision);
                     objects[i] = timestamp.toLocalDateTime();
                     break;
                 case TIMESTAMP_TZ:
-                    int tzPrecision = LocalZonedTimestampType.DEFAULT_PRECISION;
-                    Optional<DataField> tzPrecisionOptional =
-                            tableSchema.fields().stream()
-                                    .filter(dataField -> dataField.name().equals(fieldName))
-                                    .findFirst();
-                    if (tzPrecisionOptional.isPresent()
-                            && tzPrecisionOptional.get().type()
-                                    instanceof LocalZonedTimestampType) {
-                        tzPrecision =
-                                ((LocalZonedTimestampType) tzPrecisionOptional.get().type())
-                                        .getPrecision();
-                    }
+                    int tzPrecision =
+                            resolvedMapping.timestampPrecision(
+                                    i, LocalZonedTimestampType.DEFAULT_PRECISION);
                     Timestamp tzTimestamp = rowData.getTimestamp(i, tzPrecision);
                     objects[i] =
                             Instant.ofEpochMilli(tzTimestamp.getMillisecond())
@@ -351,19 +345,16 @@ public class RowConverter {
                     SeaTunnelDataType<?> valueType = mapType.getValueType();
                     Object[] key = (Object[]) convertArrayType(fieldName, keyArray, keyType);
                     Object[] value = (Object[]) convertArrayType(fieldName, valueArray, valueType);
-                    Map<Object, Object> mapData = new HashMap<>();
+                    Map<Object, Object> mapData = new HashMap<>(key.length * 4 / 3 + 1);
                     for (int j = 0; j < key.length; j++) {
                         mapData.put(key[j], value[j]);
                     }
                     objects[i] = mapData;
                     break;
                 case ROW:
-                    SeaTunnelDataType<?> rowType = seaTunnelRowType.getFieldType(i);
-                    InternalRow row =
-                            rowData.getRow(i, ((SeaTunnelRowType) rowType).getTotalFields());
-                    TableSchema nestedSchema =
-                            extractNestedSchema(tableSchema.fields().get(i).type());
-                    objects[i] = convert(row, (SeaTunnelRowType) rowType, nestedSchema);
+                    SeaTunnelRowType nestedRowType = (SeaTunnelRowType) fieldType;
+                    InternalRow row = rowData.getRow(i, nestedRowType.getTotalFields());
+                    objects[i] = convert(row, nestedRowType, resolvedMapping.nestedMapping(i));
                     break;
                 default:
                     throw CommonError.unsupportedDataType(
@@ -445,9 +436,8 @@ public class RowConverter {
                 binaryWriter.setNullAt(i);
                 continue;
             }
-            checkCanWriteWithSchema(sourceIndex, i, seaTunnelRowType, sinkFields, fieldValue);
-            String fieldName = seaTunnelRowType.getFieldName(sourceIndex);
-            switch (fieldTypes[sourceIndex].getSqlType()) {
+            SeaTunnelDataType<?> sourceFieldType = fieldTypes[sourceIndex];
+            switch (sourceFieldType.getSqlType()) {
                 case TINYINT:
                     binaryWriter.writeByte(i, (Byte) fieldValue);
                     break;
@@ -467,16 +457,20 @@ public class RowConverter {
                     binaryWriter.writeDouble(i, (Double) fieldValue);
                     break;
                 case DECIMAL:
-                    DataField decimalDataField = SchemaUtil.getDataField(sinkFields, fieldName);
+                    DataField decimalDataField = sinkFields.get(i);
                     org.apache.paimon.types.DecimalType decimalType =
                             (org.apache.paimon.types.DecimalType) decimalDataField.type();
-                    binaryWriter.writeDecimal(
-                            i,
+                    BigDecimal decimalValue = (BigDecimal) fieldValue;
+                    Decimal decimal =
                             Decimal.fromBigDecimal(
-                                    (BigDecimal) seaTunnelRow.getField(sourceIndex),
+                                    decimalValue,
                                     decimalType.getPrecision(),
-                                    decimalType.getScale()),
-                            decimalType.getPrecision());
+                                    decimalType.getScale());
+                    if (decimal == null) {
+                        throw decimalPrecisionIncompatibleException(
+                                decimalDataField, sourceFieldType, decimalValue);
+                    }
+                    binaryWriter.writeDecimal(i, decimal, decimalType.getPrecision());
                     break;
                 case STRING:
                     binaryWriter.writeString(i, BinaryString.fromString((String) fieldValue));
@@ -488,21 +482,17 @@ public class RowConverter {
                     binaryWriter.writeBoolean(i, (Boolean) fieldValue);
                     break;
                 case DATE:
-                    LocalDate date = (LocalDate) fieldValue;
-                    BinaryWriter.createValueSetter(DataTypes.DATE())
-                            .setValue(binaryWriter, i, DateTimeUtils.toInternal(date));
+                    binaryWriter.writeInt(i, DateTimeUtils.toInternal((LocalDate) fieldValue));
                     break;
                 case TIMESTAMP:
-                    DataField dataField = SchemaUtil.getDataField(sinkFields, fieldName);
-                    int precision = ((TimestampType) dataField.type()).getPrecision();
+                    int precision = ((TimestampType) sinkFields.get(i).type()).getPrecision();
                     LocalDateTime datetime = (LocalDateTime) fieldValue;
                     binaryWriter.writeTimestamp(
                             i, Timestamp.fromLocalDateTime(datetime), precision);
                     break;
                 case TIMESTAMP_TZ:
-                    DataField tzDataField = SchemaUtil.getDataField(sinkFields, fieldName);
                     int tzWritePrecision =
-                            ((LocalZonedTimestampType) tzDataField.type()).getPrecision();
+                            ((LocalZonedTimestampType) sinkFields.get(i).type()).getPrecision();
                     Instant instant = ((OffsetDateTime) fieldValue).toInstant();
                     binaryWriter.writeTimestamp(
                             i,
@@ -511,57 +501,58 @@ public class RowConverter {
                             tzWritePrecision);
                     break;
                 case TIME:
-                    LocalTime time = (LocalTime) fieldValue;
-                    BinaryWriter.createValueSetter(DataTypes.TIME())
-                            .setValue(binaryWriter, i, DateTimeUtils.toInternal(time));
+                    binaryWriter.writeInt(i, DateTimeUtils.toInternal((LocalTime) fieldValue));
                     break;
                 case MAP:
-                    MapType<?, ?> mapType =
-                            (MapType<?, ?>) seaTunnelRowType.getFieldType(sourceIndex);
-                    SeaTunnelDataType<?> keyType = mapType.getKeyType();
-                    SeaTunnelDataType<?> valueType = mapType.getValueType();
-                    DataType paimonKeyType = RowTypeConverter.reconvert(fieldName, keyType);
-                    DataType paimonValueType = RowTypeConverter.reconvert(fieldName, valueType);
+                    MapType<?, ?> mapType = (MapType<?, ?>) sourceFieldType;
+                    String mapFieldName = seaTunnelRowType.getFieldName(sourceIndex);
                     Map<?, ?> field = (Map<?, ?>) fieldValue;
-                    Object[] keys = field.keySet().toArray(new Object[0]);
-                    Object[] values = field.values().toArray(new Object[0]);
+                    int mapSize = field.size();
+                    Object[] keys = new Object[mapSize];
+                    Object[] values = new Object[mapSize];
+                    int idx = 0;
+                    for (Map.Entry<?, ?> entry : field.entrySet()) {
+                        keys[idx] = entry.getKey();
+                        values[idx] = entry.getValue();
+                        idx++;
+                    }
                     binaryWriter.writeMap(
                             i,
                             BinaryMap.valueOf(
-                                    reconvert(fieldName, keys, keyType),
-                                    reconvert(fieldName, values, valueType)),
-                            new InternalMapSerializer(paimonKeyType, paimonValueType));
+                                    reconvert(mapFieldName, keys, mapType.getKeyType()),
+                                    reconvert(mapFieldName, values, mapType.getValueType())),
+                            (InternalMapSerializer) resolvedMapping.fieldSerializer(i));
                     break;
                 case ARRAY:
-                    ArrayType<?, ?> arrayType =
-                            (ArrayType<?, ?>) seaTunnelRowType.getFieldType(sourceIndex);
+                    ArrayType<?, ?> arrayType = (ArrayType<?, ?>) sourceFieldType;
                     BinaryArray paimonArray =
-                            reconvert(fieldName, fieldValue, arrayType.getElementType());
+                            reconvert(
+                                    seaTunnelRowType.getFieldName(sourceIndex),
+                                    fieldValue,
+                                    arrayType.getElementType());
                     binaryWriter.writeArray(
                             i,
                             paimonArray,
-                            new InternalArraySerializer(
-                                    RowTypeConverter.reconvert(
-                                            fieldName, arrayType.getElementType())));
+                            (InternalArraySerializer) resolvedMapping.fieldSerializer(i));
                     break;
                 case ROW:
-                    SeaTunnelDataType<?> rowType = seaTunnelRowType.getFieldType(sourceIndex);
-                    Object row = fieldValue;
-                    RowType paimonRowType =
-                            (RowType) SchemaUtil.getDataField(sinkFields, fieldName).type();
+                    RowType paimonRowType = (RowType) sinkFields.get(i).type();
                     InternalRow paimonRow =
                             reconvert(
-                                    (SeaTunnelRow) row,
-                                    (SeaTunnelRowType) rowType,
+                                    (SeaTunnelRow) fieldValue,
+                                    (SeaTunnelRowType) sourceFieldType,
                                     paimonRowType.getFields(),
                                     resolvedMapping.nestedMapping(i));
-                    binaryWriter.writeRow(i, paimonRow, new InternalRowSerializer(paimonRowType));
+                    binaryWriter.writeRow(
+                            i,
+                            paimonRow,
+                            (InternalRowSerializer) resolvedMapping.fieldSerializer(i));
                     break;
                 default:
                     throw CommonError.unsupportedDataType(
                             PaimonBaseOptions.CONNECTOR_IDENTITY,
-                            seaTunnelRowType.getFieldType(sourceIndex).getSqlType().toString(),
-                            fieldName);
+                            sourceFieldType.getSqlType().toString(),
+                            seaTunnelRowType.getFieldName(sourceIndex));
             }
         }
         return binaryRow;
@@ -621,17 +612,23 @@ public class RowConverter {
 
     /**
      * Immutable precomputed mapping from sink field positions to source field positions, including
-     * nested {@code ROW} fields, so writers avoid rebuilding name lookup maps on every row.
+     * nested {@code ROW} fields and complex field serializers, so writers avoid repeating schema
+     * checks and serializer allocations on every row.
      */
     public static final class FieldMapping {
-        private static final FieldMapping IDENTITY = new FieldMapping(null, null);
+        private static final FieldMapping IDENTITY = new FieldMapping(null, null, null);
 
         private final int[] sourceIndices;
         private final FieldMapping[] nestedMappings;
+        private final Serializer<?>[] fieldSerializers;
 
-        private FieldMapping(int[] sourceIndices, FieldMapping[] nestedMappings) {
+        private FieldMapping(
+                int[] sourceIndices,
+                FieldMapping[] nestedMappings,
+                Serializer<?>[] fieldSerializers) {
             this.sourceIndices = sourceIndices;
             this.nestedMappings = nestedMappings;
+            this.fieldSerializers = fieldSerializers;
         }
 
         int sourceIndex(int sinkIndex) {
@@ -641,6 +638,101 @@ public class RowConverter {
         FieldMapping nestedMapping(int sinkIndex) {
             return nestedMappings == null ? null : nestedMappings[sinkIndex];
         }
+
+        Serializer<?> fieldSerializer(int sinkIndex) {
+            return fieldSerializers == null ? null : fieldSerializers[sinkIndex];
+        }
+    }
+
+    /**
+     * Immutable precomputed metadata for {@link #convert(InternalRow, SeaTunnelRowType,
+     * ReadMapping)}, caching timestamp precisions and nested {@code ROW} mappings per schema.
+     */
+    public static final class ReadMapping {
+        private static final ReadMapping EMPTY = new ReadMapping(null, null);
+
+        private final int[] timestampPrecisions;
+        private final ReadMapping[] nestedMappings;
+
+        private ReadMapping(int[] timestampPrecisions, ReadMapping[] nestedMappings) {
+            this.timestampPrecisions = timestampPrecisions;
+            this.nestedMappings = nestedMappings;
+        }
+
+        int timestampPrecision(int fieldIndex, int defaultPrecision) {
+            return timestampPrecisions == null ? defaultPrecision : timestampPrecisions[fieldIndex];
+        }
+
+        ReadMapping nestedMapping(int fieldIndex) {
+            return nestedMappings == null || nestedMappings[fieldIndex] == null
+                    ? EMPTY
+                    : nestedMappings[fieldIndex];
+        }
+    }
+
+    /**
+     * Precompute the immutable {@link ReadMapping} for {@code seaTunnelRowType} and {@code
+     * tableSchema} so readers avoid scanning {@code TableSchema} fields and rebuilding nested
+     * schemas on every row.
+     */
+    public static ReadMapping resolveReadMapping(
+            SeaTunnelRowType seaTunnelRowType, TableSchema tableSchema) {
+        return resolveReadMapping(seaTunnelRowType, tableSchema.fields());
+    }
+
+    private static ReadMapping resolveReadMapping(
+            SeaTunnelRowType seaTunnelRowType, List<DataField> paimonFields) {
+        int totalFields = seaTunnelRowType.getTotalFields();
+        int[] timestampPrecisions = null;
+        ReadMapping[] nestedMappings = null;
+        for (int i = 0; i < totalFields; i++) {
+            SeaTunnelDataType<?> fieldType = seaTunnelRowType.getFieldType(i);
+            SqlType sqlType = fieldType.getSqlType();
+            if (sqlType == SqlType.TIMESTAMP || sqlType == SqlType.TIMESTAMP_TZ) {
+                if (timestampPrecisions == null) {
+                    timestampPrecisions = new int[totalFields];
+                }
+                DataField tsField = findField(paimonFields, i, seaTunnelRowType.getFieldName(i));
+                if (sqlType == SqlType.TIMESTAMP) {
+                    timestampPrecisions[i] =
+                            tsField != null
+                                    ? ((TimestampType) tsField.type()).getPrecision()
+                                    : TimestampType.DEFAULT_PRECISION;
+                } else {
+                    timestampPrecisions[i] =
+                            tsField != null && tsField.type() instanceof LocalZonedTimestampType
+                                    ? ((LocalZonedTimestampType) tsField.type()).getPrecision()
+                                    : LocalZonedTimestampType.DEFAULT_PRECISION;
+                }
+            } else if (sqlType == SqlType.ROW) {
+                if (nestedMappings == null) {
+                    nestedMappings = new ReadMapping[totalFields];
+                }
+                DataField rowField = findField(paimonFields, i, seaTunnelRowType.getFieldName(i));
+                if (rowField == null && i < paimonFields.size()) {
+                    rowField = paimonFields.get(i);
+                }
+                RowType nestedRowType = (RowType) rowField.type();
+                nestedMappings[i] =
+                        resolveReadMapping((SeaTunnelRowType) fieldType, nestedRowType.getFields());
+            }
+        }
+        if (timestampPrecisions == null && nestedMappings == null) {
+            return ReadMapping.EMPTY;
+        }
+        return new ReadMapping(timestampPrecisions, nestedMappings);
+    }
+
+    private static DataField findField(List<DataField> paimonFields, int index, String fieldName) {
+        if (index < paimonFields.size() && paimonFields.get(index).name().equals(fieldName)) {
+            return paimonFields.get(index);
+        }
+        for (DataField field : paimonFields) {
+            if (field.name().equals(fieldName)) {
+                return field;
+            }
+        }
+        return null;
     }
 
     /**
@@ -664,36 +756,49 @@ public class RowConverter {
         int[] sourceFieldIndices = resolveSourceFieldIndices(seaTunnelRowType, sinkFields);
         SeaTunnelDataType<?>[] fieldTypes = seaTunnelRowType.getFieldTypes();
         FieldMapping[] nestedMappings = null;
+        Serializer<?>[] fieldSerializers = null;
         for (int i = 0; i < fieldTypes.length; i++) {
             int sourceIndex = sourceFieldIndices == null ? i : sourceFieldIndices[i];
             checkFieldSchemaCompatibility(sourceIndex, i, seaTunnelRowType, sinkFields);
-            if (fieldTypes[sourceIndex] instanceof SeaTunnelRowType
-                    && sinkFields.get(i).type() instanceof RowType) {
+            SeaTunnelDataType<?> sourceFieldType = fieldTypes[sourceIndex];
+            DataType sinkFieldType = sinkFields.get(i).type();
+            if (sourceFieldType instanceof SeaTunnelRowType && sinkFieldType instanceof RowType) {
+                RowType paimonRowType = (RowType) sinkFieldType;
                 if (nestedMappings == null) {
                     nestedMappings = new FieldMapping[fieldTypes.length];
                 }
                 nestedMappings[i] =
                         resolveFieldMapping(
-                                (SeaTunnelRowType) fieldTypes[sourceIndex],
-                                ((RowType) sinkFields.get(i).type()).getFields());
+                                (SeaTunnelRowType) sourceFieldType, paimonRowType.getFields());
+                if (fieldSerializers == null) {
+                    fieldSerializers = new Serializer<?>[fieldTypes.length];
+                }
+                fieldSerializers[i] = new InternalRowSerializer(paimonRowType);
+            } else if (sourceFieldType instanceof ArrayType
+                    && sinkFieldType instanceof org.apache.paimon.types.ArrayType) {
+                if (fieldSerializers == null) {
+                    fieldSerializers = new Serializer<?>[fieldTypes.length];
+                }
+                fieldSerializers[i] =
+                        new InternalArraySerializer(
+                                ((org.apache.paimon.types.ArrayType) sinkFieldType)
+                                        .getElementType());
+            } else if (sourceFieldType instanceof MapType
+                    && sinkFieldType instanceof org.apache.paimon.types.MapType) {
+                org.apache.paimon.types.MapType paimonMapType =
+                        (org.apache.paimon.types.MapType) sinkFieldType;
+                if (fieldSerializers == null) {
+                    fieldSerializers = new Serializer<?>[fieldTypes.length];
+                }
+                fieldSerializers[i] =
+                        new InternalMapSerializer(
+                                paimonMapType.getKeyType(), paimonMapType.getValueType());
             }
         }
-        if (sourceFieldIndices == null && nestedMappings == null) {
+        if (sourceFieldIndices == null && nestedMappings == null && fieldSerializers == null) {
             return FieldMapping.IDENTITY;
         }
-        return new FieldMapping(sourceFieldIndices, nestedMappings);
-    }
-
-    private static TableSchema extractNestedSchema(DataType nestedType) {
-        RowType nestedRowType = (RowType) nestedType;
-        return new TableSchema(
-                0,
-                nestedRowType.getFields(),
-                nestedRowType.getFieldCount(),
-                Collections.emptyList(),
-                Collections.emptyList(),
-                Collections.emptyMap(),
-                null);
+        return new FieldMapping(sourceFieldIndices, nestedMappings, fieldSerializers);
     }
 
     private static void checkFieldSchemaCompatibility(
@@ -705,10 +810,10 @@ public class RowConverter {
         SeaTunnelDataType<?> sourceFieldType = seaTunnelRowType.getFieldType(sourceIndex);
         DataField sinkDataField = fields.get(sinkIndex);
         DataType exceptDataType = RowTypeConverter.reconvert(sourceFieldName, sourceFieldType);
-        DataField exceptDataField = new DataField(sinkIndex, sourceFieldName, exceptDataType);
         DataType sinkDataType = sinkDataField.type();
         if (!exceptDataType.getTypeRoot().equals(sinkDataType.getTypeRoot())
                 || !StringUtils.equals(sourceFieldName, sinkDataField.name())) {
+            DataField exceptDataField = new DataField(sinkIndex, sourceFieldName, exceptDataType);
             throw CommonError.writeRowErrorWithSchemaIncompatibleSchema(
                     PaimonBaseOptions.CONNECTOR_IDENTITY,
                     sourceFieldName + StringUtils.SPACE + sourceFieldType.getSqlType(),
@@ -722,6 +827,8 @@ public class RowConverter {
                     (org.apache.paimon.types.DecimalType) sinkDataType;
             if (sinkDecimalType.getPrecision() < sourceDecimalType.getPrecision()
                     || sinkDecimalType.getScale() < sourceDecimalType.getScale()) {
+                DataField exceptDataField =
+                        new DataField(sinkIndex, sourceFieldName, exceptDataType);
                 throw CommonError.writeRowErrorWithSchemaIncompatibleSchema(
                         PaimonBaseOptions.CONNECTOR_IDENTITY,
                         sourceFieldName + StringUtils.SPACE + sourceFieldType.getSqlType(),
@@ -731,40 +838,22 @@ public class RowConverter {
         }
     }
 
-    private static void checkCanWriteWithSchema(
-            int sourceIndex,
-            int sinkIndex,
-            SeaTunnelRowType seaTunnelRowType,
-            List<DataField> fields,
-            Object fieldValue) {
-        checkFieldSchemaCompatibility(sourceIndex, sinkIndex, seaTunnelRowType, fields);
-        SeaTunnelDataType<?> sourceFieldType = seaTunnelRowType.getFieldType(sourceIndex);
-        DataField sinkDataField = fields.get(sinkIndex);
-        DataType sinkDataType = sinkDataField.type();
-        if (sourceFieldType instanceof DecimalType
-                && sinkDataType instanceof org.apache.paimon.types.DecimalType) {
-            org.apache.paimon.types.DecimalType sinkDecimalType =
-                    (org.apache.paimon.types.DecimalType) sinkDataType;
-            BigDecimal bd =
-                    ((BigDecimal) fieldValue)
-                            .setScale(sinkDecimalType.getScale(), RoundingMode.HALF_UP);
-            if (bd.precision() > sinkDecimalType.getPrecision()) {
-                String sourceFieldName = seaTunnelRowType.getFieldName(sourceIndex);
-                DataField exceptDataField =
-                        new DataField(
-                                sinkIndex,
-                                sourceFieldName,
-                                RowTypeConverter.reconvert(sourceFieldName, sourceFieldType));
-                String message =
-                        String.format(
-                                "`%s` field value is: %s, except field schema of sink is %s, but the field in sink table with actual schema is %s. Please check the schema of the sink table.",
-                                sourceFieldName,
-                                fieldValue,
-                                exceptDataField.asSQLString(),
-                                sinkDataField.asSQLString());
-                throw new PaimonConnectorException(
-                        PaimonConnectorErrorCode.DECIMAL_PRECISION_INCOMPATIBLE, message);
-            }
-        }
+    private static PaimonConnectorException decimalPrecisionIncompatibleException(
+            DataField sinkDataField, SeaTunnelDataType<?> sourceFieldType, BigDecimal fieldValue) {
+        String fieldName = sinkDataField.name();
+        DataField exceptDataField =
+                new DataField(
+                        sinkDataField.id(),
+                        fieldName,
+                        RowTypeConverter.reconvert(fieldName, sourceFieldType));
+        String message =
+                String.format(
+                        "`%s` field value is: %s, except field schema of sink is %s, but the field in sink table with actual schema is %s. Please check the schema of the sink table.",
+                        fieldName,
+                        fieldValue,
+                        exceptDataField.asSQLString(),
+                        sinkDataField.asSQLString());
+        return new PaimonConnectorException(
+                PaimonConnectorErrorCode.DECIMAL_PRECISION_INCOMPATIBLE, message);
     }
 }

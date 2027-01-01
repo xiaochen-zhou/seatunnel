@@ -61,9 +61,12 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -1111,6 +1114,251 @@ public class RowConverterTest {
         Assertions.assertSame(
                 RowConverter.resolveFieldMapping(alignedType, alignedSinkSchema),
                 RowConverter.resolveFieldMapping(alignedType, alignedSinkSchema));
+    }
+
+    @Test
+    public void seaTunnelToPaimonReusesPrecomputedFieldMappingForComplexAndTemporalTypes() {
+        SeaTunnelRowType sourceNestedType =
+                new SeaTunnelRowType(
+                        new String[] {"tags", "ts"},
+                        new SeaTunnelDataType<?>[] {
+                            ArrayType.STRING_ARRAY_TYPE, LocalTimeType.LOCAL_DATE_TIME_TYPE
+                        });
+        SeaTunnelRowType sourceType =
+                new SeaTunnelRowType(
+                        new String[] {
+                            "c_map",
+                            "c_time",
+                            "c_row",
+                            "c_array",
+                            "c_ts_tz",
+                            "c_ts",
+                            "c_date",
+                            "c_decimal"
+                        },
+                        new SeaTunnelDataType<?>[] {
+                            new MapType<>(BasicType.STRING_TYPE, BasicType.INT_TYPE),
+                            LocalTimeType.LOCAL_TIME_TYPE,
+                            sourceNestedType,
+                            ArrayType.STRING_ARRAY_TYPE,
+                            LocalTimeType.OFFSET_DATE_TIME_TYPE,
+                            LocalTimeType.LOCAL_DATE_TIME_TYPE,
+                            LocalTimeType.LOCAL_DATE_TYPE,
+                            new DecimalType(6, 2)
+                        });
+        RowType sinkNestedType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.TIMESTAMP(3), DataTypes.ARRAY(DataTypes.STRING())
+                        },
+                        new String[] {"ts", "tags"});
+        TableSchema sinkSchema =
+                tableSchema(
+                        RowType.of(
+                                new DataType[] {
+                                    DataTypes.DECIMAL(6, 2),
+                                    DataTypes.DATE(),
+                                    DataTypes.TIME(),
+                                    DataTypes.TIMESTAMP(3),
+                                    DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                                    DataTypes.ARRAY(DataTypes.STRING()),
+                                    DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()),
+                                    sinkNestedType
+                                },
+                                new String[] {
+                                    "c_decimal",
+                                    "c_date",
+                                    "c_time",
+                                    "c_ts",
+                                    "c_ts_tz",
+                                    "c_array",
+                                    "c_map",
+                                    "c_row"
+                                }));
+
+        RowConverter.FieldMapping mapping =
+                RowConverter.resolveFieldMapping(sourceType, sinkSchema);
+        Assertions.assertNotNull(mapping.fieldSerializer(5));
+        Assertions.assertNotNull(mapping.fieldSerializer(6));
+        Assertions.assertNotNull(mapping.fieldSerializer(7));
+
+        Map<String, Integer> map1 = new LinkedHashMap<>();
+        map1.put("k1", 10);
+        map1.put("k2", 20);
+        Map<String, Integer> map2 = new LinkedHashMap<>();
+        map2.put("k3", 30);
+
+        LocalDate date1 = LocalDate.of(2026, 1, 2);
+        LocalTime time1 = LocalTime.of(8, 30, 45);
+        LocalDateTime ts1 = LocalDateTime.of(2026, 1, 2, 8, 30, 45, 123_000_000);
+        OffsetDateTime tsTz1 =
+                OffsetDateTime.of(2026, 1, 2, 8, 30, 45, 456_000_000, ZoneOffset.UTC);
+
+        LocalDate date2 = LocalDate.of(2026, 5, 6);
+        LocalTime time2 = LocalTime.of(19, 15, 0);
+        LocalDateTime ts2 = LocalDateTime.of(2026, 5, 6, 19, 15, 0, 789_000_000);
+        OffsetDateTime tsTz2 =
+                OffsetDateTime.of(2026, 5, 6, 19, 15, 0, 321_000_000, ZoneOffset.UTC);
+
+        InternalRow row1 =
+                RowConverter.reconvert(
+                        new SeaTunnelRow(
+                                new Object[] {
+                                    map1,
+                                    time1,
+                                    new SeaTunnelRow(new Object[] {new String[] {"a", "b"}, ts1}),
+                                    new String[] {"x", "y"},
+                                    tsTz1,
+                                    ts1,
+                                    date1,
+                                    new BigDecimal("1234.56")
+                                }),
+                        sourceType,
+                        sinkSchema,
+                        mapping);
+        InternalRow row2 =
+                RowConverter.reconvert(
+                        new SeaTunnelRow(
+                                new Object[] {
+                                    map2,
+                                    time2,
+                                    new SeaTunnelRow(new Object[] {new String[] {"c"}, ts2}),
+                                    new String[] {"z"},
+                                    tsTz2,
+                                    ts2,
+                                    date2,
+                                    new BigDecimal("99.10")
+                                }),
+                        sourceType,
+                        sinkSchema,
+                        mapping);
+
+        Assertions.assertEquals(new BigDecimal("1234.56"), row1.getDecimal(0, 6, 2).toBigDecimal());
+        Assertions.assertEquals(DateTimeUtils.toInternal(date1), row1.getInt(1));
+        Assertions.assertEquals(DateTimeUtils.toInternal(time1), row1.getInt(2));
+        Assertions.assertEquals(ts1, row1.getTimestamp(3, 3).toLocalDateTime());
+        Assertions.assertEquals(
+                tsTz1.toInstant().toEpochMilli(), row1.getTimestamp(4, 3).getMillisecond());
+        Assertions.assertEquals("x", row1.getArray(5).getString(0).toString());
+        Assertions.assertEquals("y", row1.getArray(5).getString(1).toString());
+        Assertions.assertEquals(2, row1.getMap(6).size());
+        Assertions.assertEquals("k1", row1.getMap(6).keyArray().getString(0).toString());
+        Assertions.assertEquals(10, row1.getMap(6).valueArray().getInt(0));
+        Assertions.assertEquals("k2", row1.getMap(6).keyArray().getString(1).toString());
+        Assertions.assertEquals(20, row1.getMap(6).valueArray().getInt(1));
+        InternalRow nested1 = row1.getRow(7, 2);
+        Assertions.assertEquals(ts1, nested1.getTimestamp(0, 3).toLocalDateTime());
+        Assertions.assertEquals("a", nested1.getArray(1).getString(0).toString());
+        Assertions.assertEquals("b", nested1.getArray(1).getString(1).toString());
+
+        Assertions.assertEquals(new BigDecimal("99.10"), row2.getDecimal(0, 6, 2).toBigDecimal());
+        Assertions.assertEquals(DateTimeUtils.toInternal(date2), row2.getInt(1));
+        Assertions.assertEquals(DateTimeUtils.toInternal(time2), row2.getInt(2));
+        Assertions.assertEquals(ts2, row2.getTimestamp(3, 3).toLocalDateTime());
+        Assertions.assertEquals(
+                tsTz2.toInstant().toEpochMilli(), row2.getTimestamp(4, 3).getMillisecond());
+        Assertions.assertEquals("z", row2.getArray(5).getString(0).toString());
+        Assertions.assertEquals(1, row2.getMap(6).size());
+        Assertions.assertEquals("k3", row2.getMap(6).keyArray().getString(0).toString());
+        Assertions.assertEquals(30, row2.getMap(6).valueArray().getInt(0));
+        InternalRow nested2 = row2.getRow(7, 2);
+        Assertions.assertEquals(ts2, nested2.getTimestamp(0, 3).toLocalDateTime());
+        Assertions.assertEquals("c", nested2.getArray(1).getString(0).toString());
+
+        // Decimal value overflow is still enforced when using a precomputed FieldMapping
+        Assertions.assertThrowsExactly(
+                PaimonConnectorException.class,
+                () ->
+                        RowConverter.reconvert(
+                                new SeaTunnelRow(
+                                        new Object[] {
+                                            map1,
+                                            time1,
+                                            null,
+                                            null,
+                                            tsTz1,
+                                            ts1,
+                                            date1,
+                                            new BigDecimal("12345.67")
+                                        }),
+                                sourceType,
+                                sinkSchema,
+                                mapping));
+    }
+
+    @Test
+    public void paimonToSeaTunnelReusesPrecomputedReadMapping() {
+        RowType nestedPaimonType =
+                RowType.of(
+                        new DataType[] {DataTypes.INT(), DataTypes.TIMESTAMP(3)},
+                        new String[] {"nested_id", "nested_ts"});
+        TableSchema fullSchema =
+                tableSchema(
+                        RowType.of(
+                                new DataType[] {
+                                    DataTypes.INT(),
+                                    DataTypes.TIMESTAMP(3),
+                                    DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                                    nestedPaimonType
+                                },
+                                new String[] {"id", "ts_col", "ts_tz_col", "nested_col"}));
+
+        // Project a subset of columns in a different order than the full table schema
+        SeaTunnelRowType projectedNestedType =
+                new SeaTunnelRowType(
+                        new String[] {"nested_id", "nested_ts"},
+                        new SeaTunnelDataType<?>[] {
+                            BasicType.INT_TYPE, LocalTimeType.LOCAL_DATE_TIME_TYPE
+                        });
+        SeaTunnelRowType projectedType =
+                new SeaTunnelRowType(
+                        new String[] {"nested_col", "ts_tz_col", "ts_col"},
+                        new SeaTunnelDataType<?>[] {
+                            projectedNestedType,
+                            LocalTimeType.OFFSET_DATE_TIME_TYPE,
+                            LocalTimeType.LOCAL_DATE_TIME_TYPE
+                        });
+
+        RowConverter.ReadMapping readMapping =
+                RowConverter.resolveReadMapping(projectedType, fullSchema);
+
+        LocalDateTime ts = LocalDateTime.of(2026, 3, 15, 10, 20, 30, 123_000_000);
+        OffsetDateTime tsTz =
+                OffsetDateTime.of(2026, 3, 15, 10, 20, 30, 456_000_000, ZoneOffset.UTC);
+
+        BinaryRow nestedBinaryRow = new BinaryRow(2);
+        BinaryRowWriter nestedWriter = new BinaryRowWriter(nestedBinaryRow);
+        nestedWriter.writeInt(0, 7);
+        nestedWriter.writeTimestamp(1, Timestamp.fromLocalDateTime(ts), 3);
+
+        BinaryRow projectedRow = new BinaryRow(3);
+        BinaryRowWriter projectedWriter = new BinaryRowWriter(projectedRow);
+        projectedWriter.writeRow(0, nestedBinaryRow, new InternalRowSerializer(nestedPaimonType));
+        projectedWriter.writeTimestamp(
+                1, Timestamp.fromEpochMillis(tsTz.toInstant().toEpochMilli()), 3);
+        projectedWriter.writeTimestamp(2, Timestamp.fromLocalDateTime(ts), 3);
+
+        SeaTunnelRow converted = RowConverter.convert(projectedRow, projectedType, readMapping);
+        SeaTunnelRow convertedNested = (SeaTunnelRow) converted.getField(0);
+        Assertions.assertEquals(7, convertedNested.getField(0));
+        Assertions.assertEquals(ts, convertedNested.getField(1));
+        Assertions.assertEquals(
+                OffsetDateTime.ofInstant(tsTz.toInstant(), ZoneOffset.UTC), converted.getField(1));
+        Assertions.assertEquals(ts, converted.getField(2));
+
+        // Schemas without timestamp or nested ROW reuse the shared empty read mapping
+        SeaTunnelRowType simpleType =
+                new SeaTunnelRowType(
+                        new String[] {"id", "name"},
+                        new SeaTunnelDataType<?>[] {BasicType.INT_TYPE, BasicType.STRING_TYPE});
+        TableSchema simpleSchema =
+                tableSchema(
+                        RowType.of(
+                                new DataType[] {DataTypes.INT(), DataTypes.STRING()},
+                                new String[] {"id", "name"}));
+        Assertions.assertSame(
+                RowConverter.resolveReadMapping(simpleType, simpleSchema),
+                RowConverter.resolveReadMapping(simpleType, simpleSchema));
     }
 
     private static SeaTunnelRowType nestedRowType(SeaTunnelDataType<?> buyerNameType) {

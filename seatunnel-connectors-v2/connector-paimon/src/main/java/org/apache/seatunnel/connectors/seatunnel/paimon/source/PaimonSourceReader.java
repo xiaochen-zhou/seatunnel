@@ -53,6 +53,7 @@ public class PaimonSourceReader implements SourceReader<SeaTunnelRow, PaimonSour
     private final Map<String, FileStoreTable> tables;
     private final Map<String, SeaTunnelRowType> seaTunnelRowTypes;
     private final Map<String, TableRead> tableReads;
+    private final Map<String, RowConverter.ReadMapping> readMappings = new HashMap<>();
     private volatile boolean noMoreSplit;
 
     public PaimonSourceReader(
@@ -87,6 +88,12 @@ public class PaimonSourceReader implements SourceReader<SeaTunnelRow, PaimonSour
                 String tableId = split.getTableId();
                 FileStoreTable table = tables.get(tableId);
                 SeaTunnelRowType seaTunnelRowType = seaTunnelRowTypes.get(tableId);
+                RowConverter.ReadMapping readMapping =
+                        readMappings.computeIfAbsent(
+                                tableId,
+                                id ->
+                                        RowConverter.resolveReadMapping(
+                                                seaTunnelRowType, table.schema()));
                 TableRead tableRead = tableReads.get(tableId);
                 try (final RecordReader<InternalRow> reader =
                                 tableRead.executeFilter().createReader(split.getSplit());
@@ -95,7 +102,7 @@ public class PaimonSourceReader implements SourceReader<SeaTunnelRow, PaimonSour
                     while (rowIterator.hasNext()) {
                         final InternalRow row = rowIterator.next();
                         final SeaTunnelRow seaTunnelRow =
-                                RowConverter.convert(row, seaTunnelRowType, table.schema());
+                                RowConverter.convert(row, seaTunnelRowType, readMapping);
                         if (Boundedness.UNBOUNDED.equals(context.getBoundedness())) {
                             RowKind rowKind =
                                     RowKindConverter.convertPaimonRowKind2SeatunnelRowkind(
